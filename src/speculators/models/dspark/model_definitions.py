@@ -44,6 +44,41 @@ class MarkovHead(nn.Module):
         """Look up W1 embeddings for the given previous-token ids."""
         return self.markov_w1(token_ids.long())
 
+    def step_bias(
+        self,
+        *,
+        prev_token_ids: torch.Tensor,  # [..., frontier]
+        hidden_states: torch.Tensor,  # [..., frontier, hidden]
+        prev_emb: torch.Tensor | None = None,  # [..., frontier, r]
+        state: torch.Tensor | None = None,  # [..., frontier, r], RNN only
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Bias one depth and return the next RNN state, if applicable.
+
+        This is shared by teacher-forced blocks and tree replay so both paths
+        use exactly the same vanilla/gated/RNN recurrence and projections.
+        """
+        if prev_emb is None:
+            prev_emb = self.prev_embeddings(prev_token_ids)
+        prev_emb = prev_emb.to(self.markov_w2.weight.dtype)
+
+        if self.head_type == "vanilla":
+            return self.markov_w2(prev_emb), None
+
+        hidden_states = hidden_states.to(prev_emb.dtype)
+        if self.head_type == "gated":
+            gate = torch.sigmoid(
+                self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
+            )
+            return self.markov_w2(gate * prev_emb), None
+
+        if state is None:
+            state = prev_emb.new_zeros(*prev_emb.shape[:-1], self.markov_rank)
+        z = torch.cat([state, prev_emb, hidden_states], dim=-1)
+        gate_raw, cand_raw, out_raw = self.joint_proj(z).chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        next_state = gate * state + (1.0 - gate) * torch.tanh(cand_raw)
+        return self.markov_w2(torch.tanh(out_raw)), next_state
+
     def block_bias(
         self,
         *,
@@ -52,31 +87,24 @@ class MarkovHead(nn.Module):
         prev_emb: torch.Tensor | None = None,  # [N, block_size, r]
     ) -> torch.Tensor:
         """Return the per-position logit bias, shape [N, block_size, draft_vocab]."""
-        if prev_emb is None:
-            prev_emb = self.prev_embeddings(prev_token_ids)
-        prev_emb = prev_emb.to(self.markov_w2.weight.dtype)
-
-        if self.head_type == "vanilla":
-            return self.markov_w2(prev_emb)
-
-        if self.head_type == "gated":
-            hidden_states = hidden_states.to(prev_emb.dtype)
-            gate = torch.sigmoid(
-                self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
+        if self.head_type != "rnn":
+            bias, _ = self.step_bias(
+                prev_token_ids=prev_token_ids,
+                hidden_states=hidden_states,
+                prev_emb=prev_emb,
             )
-            return self.markov_w2(gate * prev_emb)
+            return bias
 
-        # rnn: maintain a recurrent state across block positions.
-        hidden_states = hidden_states.to(prev_emb.dtype)
-        num_blocks, block_size, _ = prev_emb.shape
-        state = prev_emb.new_zeros(num_blocks, self.markov_rank)
+        state = None
         outputs = []
-        for k in range(block_size):
-            z = torch.cat([state, prev_emb[:, k], hidden_states[:, k]], dim=-1)
-            gate_raw, cand_raw, out_raw = self.joint_proj(z).chunk(3, dim=-1)
-            gate = torch.sigmoid(gate_raw)
-            state = gate * state + (1.0 - gate) * torch.tanh(cand_raw)
-            outputs.append(self.markov_w2(torch.tanh(out_raw)))
+        for k in range(prev_token_ids.shape[1]):
+            bias, state = self.step_bias(
+                prev_token_ids=prev_token_ids[:, k],
+                hidden_states=hidden_states[:, k],
+                prev_emb=None if prev_emb is None else prev_emb[:, k],
+                state=state,
+            )
+            outputs.append(bias)
         return torch.stack(outputs, dim=1)
 
 

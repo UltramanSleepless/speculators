@@ -65,3 +65,40 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             "hidden state as the confidence-head input."
         ),
     )
+
+    # Tree replay settings are model configuration so checkpoints are
+    # self-describing. Loss weights remain run-specific training arguments.
+    tree_loss_top_k: int = Field(
+        default=4,
+        ge=1,
+        description="Branching factor and frontier-width cap for tree training.",
+    )
+    tree_loss_num_anchors: int = Field(
+        default=0,
+        ge=0,
+        description="Anchors subsampled per step for tree replay; 0 disables it.",
+    )
+    tree_loss_max_nodes: int = Field(
+        default=32,
+        ge=0,
+        description="Global packed-tree node budget; 0 disables packing.",
+    )
+    tree_rank_margin: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Margin of the target-mass ranking hinge, in logit units.",
+    )
+    tree_rank_hinge_cap: float = Field(
+        default=4.0,
+        ge=0.0,
+        description="Maximum per-token ranking hinge; 0 disables the cap.",
+    )
+    tree_rank_top_j: int = Field(
+        default=0,
+        ge=0,
+        description="Target tokens used by ranking; 0 resolves to tree_loss_top_k.",
+    )
+    tree_loss_grad_checkpoint: bool = Field(
+        default=True,
+        description="Recompute each tree depth's vocabulary slab during backward.",
+    )

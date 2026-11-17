@@ -1,8 +1,10 @@
 """Unit tests for the DSpark loss and metrics."""
 
+import pytest
 import torch
 
 from speculators.models.dspark.metrics import compute_metrics
+from speculators.models.dspark.tree_loss import DSparkTreeLossInputs
 from speculators.models.metrics import resolve_loss_config
 
 _DEFAULT_LOSS = resolve_loss_config('{"ce": 0.1, "tv": 0.9}')
@@ -190,3 +192,72 @@ class TestComputeMetrics:
             assert key in metrics
         # all metric values must be tensors (so dist.reduce works in the trainer)
         assert all(torch.is_tensor(v) for v in metrics.values())
+
+    def test_tree_losses_default_off_preserve_base_loss(self):
+        logits = _ids_to_logits(torch.tensor([[0, 1]]), 8)
+        targets = _ids_to_logits(torch.tensor([[1, 2]]), 8)
+        loss_mask = torch.ones(1, 2)
+        plain_loss, _ = compute_metrics(
+            logits, targets, None, loss_mask, 2, loss_config=_DEFAULT_LOSS
+        )
+        tree_loss, metrics = compute_metrics(
+            logits,
+            targets,
+            None,
+            loss_mask,
+            2,
+            loss_config=_DEFAULT_LOSS,
+            tree_inputs=_single_node_tree(),
+        )
+        assert torch.equal(tree_loss, plain_loss)
+        # Explicitly supplied tree inputs still expose raw diagnostic metrics;
+        # zero alphas only disable their contribution to the optimized loss.
+        assert metrics["tree_nll_loss_total"] == pytest.approx(0.7)
+        assert metrics["tree_rank_loss_total"] == pytest.approx(0.8)
+        assert all(torch.is_tensor(value) for value in metrics.values())
+
+    def test_tree_alphas_are_independent_and_metrics_are_unweighted(self):
+        logits = _ids_to_logits(torch.tensor([[0, 1]]), 8)
+        targets = _ids_to_logits(torch.tensor([[1, 2]]), 8)
+        loss_mask = torch.ones(1, 2)
+
+        def run(survival_alpha=0.0, rank_alpha=0.0):
+            return compute_metrics(
+                logits,
+                targets,
+                None,
+                loss_mask,
+                2,
+                loss_config=_DEFAULT_LOSS,
+                tree_inputs=_single_node_tree(),
+                tree_survival_alpha=survival_alpha,
+                tree_rank_alpha=rank_alpha,
+            )
+
+        base_loss, _ = run()
+        survival_loss, survival_metrics = run(survival_alpha=0.4)
+        rank_loss, rank_metrics = run(rank_alpha=0.3)
+        expected_survival = -torch.log(torch.tensor(0.5))
+        expected_rank = 1.5 / 0.8
+        assert survival_loss - base_loss == pytest.approx(0.4 * expected_survival)
+        assert rank_loss - base_loss == pytest.approx(0.3 * expected_rank)
+        assert survival_metrics["tree_nll_loss_sum"] == pytest.approx(
+            0.7 * expected_survival
+        )
+        assert survival_metrics["tree_nll_loss_total"] == pytest.approx(0.7)
+        assert rank_metrics["tree_rank_loss_sum"] == pytest.approx(1.5)
+        assert rank_metrics["tree_rank_loss_total"] == pytest.approx(0.8)
+        assert survival_metrics["loss_sum"] == pytest.approx(survival_loss)
+
+
+def _single_node_tree() -> DSparkTreeLossInputs:
+    return DSparkTreeLossInputs(
+        node_logprobs=[torch.log(torch.tensor([[0.5]]))],
+        node_masses=[torch.tensor([[0.7]])],
+        node_valids=[torch.ones(1, 1, dtype=torch.bool)],
+        rank_hinges=[torch.tensor([[1.5]])],
+        rank_weights=[torch.tensor([[0.8]])],
+        depth_valids=[torch.ones(1, dtype=torch.bool)],
+        node_packed_masks=[torch.ones(1, 1, dtype=torch.bool)],
+        argmax_survived=[torch.ones(1, dtype=torch.bool)],
+    )

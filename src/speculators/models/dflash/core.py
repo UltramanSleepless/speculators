@@ -331,8 +331,8 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         """Run the anchored-block draft transformer up to the draft logits.
 
         Returns ``(hidden, logits, targets, aligned_loss_mask,
-        anchored_block_indices)``. DSpark reuses this and adds its Markov and
-        confidence heads before computing its own loss.
+        anchored_block_indices, anchor_valid)``. DSpark reuses this and adds its
+        Markov and confidence heads before computing its own loss.
         """
         device = hidden_states.device
         total_seq_len = hidden_states.shape[1]
@@ -419,7 +419,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         if not self.config.sample_from_anchor:
             aligned_loss_mask[:, :: self.block_size] = 0
 
-        return hidden, logits, targets, aligned_loss_mask, anchored_block_indices
+        return (
+            hidden,
+            logits,
+            targets,
+            aligned_loss_mask,
+            anchored_block_indices,
+            anchor_valid,
+        )
 
     @conditional_torch_compile
     def forward(
@@ -437,7 +444,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         dpace_alpha: float = 0.5,
         **kwargs,
     ):
-        _, logits, targets, aligned_loss_mask, _ = self._backbone_forward(
+        _, logits, targets, aligned_loss_mask, _, _ = self._backbone_forward(
             hidden_states,
             input_ids,
             loss_mask,

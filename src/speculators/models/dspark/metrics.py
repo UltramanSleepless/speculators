@@ -1,6 +1,7 @@
 """Loss and metrics for the DSpark draft model.
 
-loss = compound_loss(logits, targets) + conf_alpha * BCE(confidence, accept_rate)
+The total loss adds compound token losses, confidence BCE, and the optional
+packed-tree survival and pre-packing target-mass ranking objectives.
 
 The confidence target ``accept_rate = sum_v min(q_v, p_v) = 1 - d_TV`` is the
 analytical acceptance rate (the overlap ``tv_loss`` already computes).
@@ -13,6 +14,12 @@ from typing import Any
 import torch
 from torch.nn.functional import binary_cross_entropy_with_logits, softmax
 
+from speculators.models.dspark.tree_loss import (
+    DSparkTreeLossInputs,
+    compute_tree_loss_terms,
+    normalize_tree_loss,
+    zero_tree_loss_terms,
+)
 from speculators.models.metrics import (
     LossConfig,
     compound_loss,
@@ -57,6 +64,9 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = True,
+    tree_inputs: DSparkTreeLossInputs | None = None,
+    tree_survival_alpha: float = 0.0,
+    tree_rank_alpha: float = 0.0,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the DSpark loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
 
@@ -125,6 +135,31 @@ def compute_metrics(
                 (conf_prefix - accept_prefix) * draft_mask
             ).sum()
             metrics["confidence_cumprod_bias_total"] = draft_mask.sum().clamp_min(1.0)
+
+    tree_terms = (
+        compute_tree_loss_terms(tree_inputs=tree_inputs, loss_decay_gamma=gamma)
+        if tree_inputs is not None
+        else zero_tree_loss_terms(logits)
+    )
+    zero = logits.new_zeros((), dtype=torch.float32)
+    tree_nll_loss = zero
+    if tree_survival_alpha > 0:
+        tree_nll_loss = normalize_tree_loss(
+            tree_terms["tree_nll_loss_sum"],
+            tree_terms["tree_nll_loss_total"],
+        )
+        loss = loss + tree_survival_alpha * tree_nll_loss
+    tree_rank_loss = zero
+    if tree_rank_alpha > 0:
+        tree_rank_loss = normalize_tree_loss(
+            tree_terms["tree_rank_loss_sum"],
+            tree_terms["tree_rank_loss_total"],
+        )
+        loss = loss + tree_rank_alpha * tree_rank_loss
+    # Metrics stay unweighted and use local numerator/denominator pairs; the
+    # trainer SUM-reduces them before normalization. Only backward terms use
+    # the synchronized global denominator above.
+    metrics.update({key: value.detach() for key, value in tree_terms.items()})
 
     ones = torch.ones((), device=device)
     metrics["loss_sum"] = loss.detach().clone()

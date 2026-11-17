@@ -51,6 +51,15 @@ DRAFT_ARCH_CONFIGS: dict[str, type] = {
     "llama": LlamaConfig,
     "qwen3": Qwen3Config,
 }
+DSPARK_TREE_CONFIG_FLAGS: dict[str, str] = {
+    "tree_loss_top_k": "--tree-loss-top-k",
+    "tree_loss_num_anchors": "--tree-loss-num-anchors",
+    "tree_loss_max_nodes": "--tree-loss-max-nodes",
+    "tree_rank_margin": "--tree-rank-margin",
+    "tree_rank_hinge_cap": "--tree-rank-hinge-cap",
+    "tree_rank_top_j": "--tree-rank-top-j",
+    "tree_loss_grad_checkpoint": "--tree-loss-grad-checkpoint",
+}
 MROPE_INVERSE_TOLERANCE = 1e-6
 
 
@@ -420,6 +429,14 @@ def parse_vocab_mappings(args: argparse.Namespace):
     return None, None, verifier_vocab_size
 
 
+def _apply_dspark_tree_config_overrides(config, args: argparse.Namespace) -> None:
+    """Apply only explicitly supplied tree settings to a loaded DSpark config."""
+    if args.speculator_type != "dspark":
+        return
+    for name in getattr(args, "_dspark_tree_config_overrides", set()):
+        setattr(config, name, getattr(args, name))
+
+
 def _build_from_config_only(
     model_class: type[SpeculatorModel],
     path: str,
@@ -483,7 +500,7 @@ def build_draft_model(
                 "initializing fresh draft weights from the saved speculator config.",
                 args.from_pretrained,
             )
-            return _build_from_config_only(
+            model = _build_from_config_only(
                 model_class,
                 args.from_pretrained,
                 t2d=t2d,
@@ -493,6 +510,8 @@ def build_draft_model(
                     args.draft_attn_impl if args.speculator_type != "mtp" else None
                 ),
             )
+            _apply_dspark_tree_config_overrides(model.config, args)
+            return model
         if args.speculator_type != "mtp":
             # _attn_implementation is never serialized by HF configs, so re-apply
             # the CLI selection before construction -- mirroring from_training_args.
@@ -500,6 +519,7 @@ def build_draft_model(
             # __init__ resolves its own default ("eager") when it is absent.
             config = model_class.config_class.from_pretrained(args.from_pretrained)
             config.transformer_layer_config._attn_implementation = args.draft_attn_impl
+            _apply_dspark_tree_config_overrides(config, args)
             return model_class.from_pretrained(
                 args.from_pretrained,
                 config=config,
@@ -825,7 +845,7 @@ def validate_draft_init_args(
         )
 
 
-def parse_args():
+def parse_args():  # noqa: C901
     parser = argparse.ArgumentParser()
     parser.add_argument("--verifier-name-or-path", type=str, required=True)
     parser.add_argument(
@@ -1213,6 +1233,61 @@ def parse_args():
         help="DSpark: weight of the confidence-head BCE term (default: 1.0).",
     )
     parser.add_argument(
+        "--tree-survival-alpha",
+        type=float,
+        default=0.0,
+        help="DSpark: weight of packed-tree survival NLL (default: 0, disabled).",
+    )
+    parser.add_argument(
+        "--tree-rank-alpha",
+        type=float,
+        default=0.0,
+        help="DSpark: weight of pre-packing target-mass ranking (default: 0).",
+    )
+    parser.add_argument(
+        "--tree-loss-top-k",
+        type=int,
+        default=4,
+        help="DSpark tree replay branching factor and frontier cap (default: 4).",
+    )
+    parser.add_argument(
+        "--tree-loss-num-anchors",
+        type=int,
+        default=0,
+        help="DSpark anchors subsampled for tree replay; required when enabled.",
+    )
+    parser.add_argument(
+        "--tree-loss-max-nodes",
+        type=int,
+        default=32,
+        help="DSpark global packed-tree node budget; 0 disables packing (default: 32).",
+    )
+    parser.add_argument(
+        "--tree-rank-margin",
+        type=float,
+        default=1.0,
+        help="DSpark target-mass ranking margin in logit units (default: 1.0).",
+    )
+    parser.add_argument(
+        "--tree-rank-hinge-cap",
+        type=float,
+        default=4.0,
+        help="DSpark per-token ranking hinge cap; 0 disables it (default: 4.0).",
+    )
+    parser.add_argument(
+        "--tree-rank-top-j",
+        type=int,
+        default=0,
+        help="DSpark target tokens used by ranking; 0 uses tree top-k (default: 0).",
+    )
+    parser.add_argument(
+        "--tree-loss-grad-checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="DSpark: checkpoint each tree depth's vocabulary slab "
+        "(disable with --no-tree-loss-grad-checkpoint).",
+    )
+    parser.add_argument(
         "--draft-attn-impl",
         type=str,
         default="simple_flex_attention",
@@ -1375,8 +1450,43 @@ def parse_args():
         args.muon_lr = 10 * args.lr
 
     provided = explicitly_provided_dests(parser, DECODER_SHAPING_FLAGS)
+    args._dspark_tree_config_overrides = explicitly_provided_dests(
+        parser, DSPARK_TREE_CONFIG_FLAGS
+    )
     validate_draft_init_args(parser, args, provided)
     resolve_loss_config(args.loss_fn)
+
+    tree_enabled = args.tree_survival_alpha > 0 or args.tree_rank_alpha > 0
+    if args.speculator_type != "dspark" and (
+        tree_enabled or args._dspark_tree_config_overrides
+    ):
+        parser.error("DSpark tree loss arguments require --speculator-type=dspark")
+    if args.tree_survival_alpha < 0 or args.tree_rank_alpha < 0:
+        parser.error("Tree loss alpha values must be >= 0")
+    if args.tree_loss_top_k < 1:
+        parser.error("--tree-loss-top-k must be >= 1")
+    if args.tree_loss_num_anchors < 0:
+        parser.error("--tree-loss-num-anchors must be >= 0")
+    if args.tree_loss_max_nodes < 0:
+        parser.error("--tree-loss-max-nodes must be >= 0 (0 disables packing)")
+    if args.tree_rank_margin < 0:
+        parser.error("--tree-rank-margin must be >= 0")
+    if args.tree_rank_hinge_cap < 0:
+        parser.error("--tree-rank-hinge-cap must be >= 0 (0 disables the cap)")
+    if args.tree_rank_top_j < 0:
+        parser.error("--tree-rank-top-j must be >= 0 (0 uses tree top-k)")
+    if (
+        tree_enabled
+        and args.tree_loss_num_anchors == 0
+        and (
+            not args.from_pretrained
+            or "tree_loss_num_anchors" in args._dspark_tree_config_overrides
+        )
+    ):
+        parser.error(
+            "Tree losses require --tree-loss-num-anchors > 0 (or a positive "
+            "value saved in --from-pretrained config)"
+        )
 
     if args.per_position_loss_weight == "dpace":
         if args.loss_fn != "ce":

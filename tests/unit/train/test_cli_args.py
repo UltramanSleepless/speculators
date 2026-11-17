@@ -1,6 +1,10 @@
 """Tests for CLI arguments."""
 
-from scripts.train import parse_args
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.train import _apply_dspark_tree_config_overrides, parse_args
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.core import DSparkDraftModel
 from speculators.models.eagle3.core import Eagle3DraftModel
@@ -160,6 +164,91 @@ def test_dspark_confidence_head_alpha(monkeypatch):
     train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
     assert train_kw["confidence_head_alpha"] == 0.5
     assert val_kw["confidence_head_alpha"] == 0.5
+
+
+def test_dspark_tree_loss_defaults_disabled(monkeypatch):
+    args = _parse(monkeypatch, ["--speculator-type", "dspark"])
+    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
+    assert train_kw["tree_survival_alpha"] == 0.0
+    assert train_kw["tree_rank_alpha"] == 0.0
+    assert val_kw["tree_survival_alpha"] == 0.0
+    assert val_kw["tree_rank_alpha"] == 0.0
+    assert args._dspark_tree_config_overrides == set()
+    assert "tree_loss_top_k" not in train_kw
+
+
+def test_dspark_tree_loss_cli_flow(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        [
+            "--speculator-type",
+            "dspark",
+            "--tree-survival-alpha",
+            "0.25",
+            "--tree-rank-alpha",
+            "0.5",
+            "--tree-loss-num-anchors",
+            "16",
+            "--tree-loss-top-k",
+            "3",
+            "--tree-loss-max-nodes",
+            "24",
+            "--tree-rank-margin",
+            "0.75",
+            "--tree-rank-hinge-cap",
+            "2.0",
+            "--tree-rank-top-j",
+            "2",
+            "--no-tree-loss-grad-checkpoint",
+        ],
+    )
+    train_kw, val_kw = DSparkDraftModel.get_trainer_kwargs(**vars(args))
+    for call_kwargs in (train_kw, val_kw):
+        assert call_kwargs["tree_survival_alpha"] == 0.25
+        assert call_kwargs["tree_rank_alpha"] == 0.5
+        assert call_kwargs["tree_loss_num_anchors"] == 16
+        assert call_kwargs["tree_loss_top_k"] == 3
+        assert call_kwargs["tree_loss_max_nodes"] == 24
+        assert call_kwargs["tree_rank_margin"] == 0.75
+        assert call_kwargs["tree_rank_hinge_cap"] == 2.0
+        assert call_kwargs["tree_rank_top_j"] == 2
+        assert call_kwargs["tree_loss_grad_checkpoint"] is False
+
+
+def test_dspark_tree_loss_requires_anchor_subsampling(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(
+            monkeypatch,
+            ["--speculator-type", "dspark", "--tree-survival-alpha", "0.1"],
+        )
+
+
+def test_dspark_pretrained_can_use_saved_anchor_count(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        [
+            "--speculator-type",
+            "dspark",
+            "--from-pretrained",
+            "dummy-checkpoint",
+            "--tree-survival-alpha",
+            "0.1",
+        ],
+    )
+    train_kw, _ = DSparkDraftModel.get_trainer_kwargs(**vars(args))
+    assert "tree_loss_num_anchors" not in train_kw
+
+
+def test_dspark_checkpoint_only_receives_explicit_tree_overrides():
+    config = SimpleNamespace(tree_loss_top_k=4, tree_loss_num_anchors=12)
+    args = SimpleNamespace(
+        speculator_type="dspark",
+        tree_loss_top_k=7,
+        _dspark_tree_config_overrides={"tree_loss_top_k"},
+    )
+    _apply_dspark_tree_config_overrides(config, args)
+    assert config.tree_loss_top_k == 7
+    assert config.tree_loss_num_anchors == 12
 
 
 # ---------------------------------------------------------------------------

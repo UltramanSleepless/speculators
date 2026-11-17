@@ -8,6 +8,7 @@ from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.metrics import compute_metrics
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
+from speculators.models.dspark.tree_loss import build_tree_loss_inputs
 from speculators.models.metrics import LossConfig, kl_div_loss, resolve_loss_config
 from speculators.models.utils import conditional_torch_compile
 
@@ -80,6 +81,13 @@ class DSparkDraftModel(DFlashDraftModel):
                 if confidence_head_with_markov_arg is None
                 else confidence_head_with_markov_arg
             ),
+            tree_loss_top_k=kwargs.get("tree_loss_top_k", 4),
+            tree_loss_num_anchors=kwargs.get("tree_loss_num_anchors", 0),
+            tree_loss_max_nodes=kwargs.get("tree_loss_max_nodes", 32),
+            tree_rank_margin=kwargs.get("tree_rank_margin", 1.0),
+            tree_rank_hinge_cap=kwargs.get("tree_rank_hinge_cap", 4.0),
+            tree_rank_top_j=kwargs.get("tree_rank_top_j", 0),
+            tree_loss_grad_checkpoint=kwargs.get("tree_loss_grad_checkpoint", True),
         )
 
         model = cls(config=config)
@@ -89,7 +97,7 @@ class DSparkDraftModel(DFlashDraftModel):
 
     @staticmethod
     def get_trainer_kwargs(**kwargs) -> tuple[dict, dict]:
-        """Resolve DSpark's compound loss from ``--loss-fn``."""
+        """Resolve loss arguments, preserving checkpoint tree settings by default."""
         loss_config = resolve_loss_config(kwargs["loss_fn"])
         gamma = kwargs.get("dflash_decay_gamma", 4.0)
         max_anchors = kwargs.get("max_anchors", 3072)
@@ -105,7 +113,24 @@ class DSparkDraftModel(DFlashDraftModel):
             "confidence_head_alpha": confidence_head_alpha,
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
+            "tree_survival_alpha": kwargs.get("tree_survival_alpha", 0.0),
+            "tree_rank_alpha": kwargs.get("tree_rank_alpha", 0.0),
         }
+        # parse_args records explicitly supplied tree settings. New models save
+        # all of them in config; pretrained models only receive real CLI
+        # overrides instead of being silently reset by argparse defaults.
+        explicit = kwargs.get("_dspark_tree_config_overrides", set())
+        for name in (
+            "tree_loss_top_k",
+            "tree_loss_num_anchors",
+            "tree_loss_max_nodes",
+            "tree_rank_margin",
+            "tree_rank_hinge_cap",
+            "tree_rank_top_j",
+            "tree_loss_grad_checkpoint",
+        ):
+            if name in explicit:
+                shared[name] = kwargs[name]
         return dict(shared), dict(shared)
 
     @conditional_torch_compile
@@ -123,19 +148,33 @@ class DSparkDraftModel(DFlashDraftModel):
         confidence_head_alpha: float = 1.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
+        tree_survival_alpha: float = 0.0,
+        tree_rank_alpha: float = 0.0,
+        tree_loss_top_k: int | None = None,
+        tree_loss_num_anchors: int | None = None,
+        tree_loss_max_nodes: int | None = None,
+        tree_rank_margin: float | None = None,
+        tree_rank_hinge_cap: float | None = None,
+        tree_rank_top_j: int | None = None,
+        tree_loss_grad_checkpoint: bool | None = None,
         **kwargs,
     ):
-        hidden, logits, targets, aligned_loss_mask, anchored_block_indices = (
-            self._backbone_forward(
-                hidden_states,
-                input_ids,
-                loss_mask,
-                verifier_last_hidden_states,
-                document_ids,
-                position_ids,
-                max_anchors=max_anchors,
-                **kwargs,
-            )
+        (
+            hidden,
+            logits,
+            targets,
+            aligned_loss_mask,
+            anchored_block_indices,
+            anchor_valid,
+        ) = self._backbone_forward(
+            hidden_states,
+            input_ids,
+            loss_mask,
+            verifier_last_hidden_states,
+            document_ids,
+            position_ids,
+            max_anchors=max_anchors,
+            **kwargs,
         )
 
         # DSpark: add the Markov logit bias and predict per-position confidence.
@@ -157,6 +196,7 @@ class DSparkDraftModel(DFlashDraftModel):
                 [block_tokens[:, :1], block_tokens[:, :-1]], dim=1
             )  # [num_blocks, block]
         hidden_blocks = hidden.view(num_blocks, block, -1)
+        base_logits = logits.view(num_blocks, block, -1)
 
         confidence_logits = None
         prev_emb = None
@@ -167,9 +207,7 @@ class DSparkDraftModel(DFlashDraftModel):
                 hidden_states=hidden_blocks,
                 prev_emb=prev_emb,
             )
-            logits = (logits.view(num_blocks, block, -1) + markov_bias).view(
-                1, mask_tokens_size, -1
-            )
+            logits = (base_logits + markov_bias).view(1, mask_tokens_size, -1)
 
         if self.confidence_head is not None:
             # confidence_head_with_markov requires markov_rank > 0 (enforced in
@@ -184,6 +222,62 @@ class DSparkDraftModel(DFlashDraftModel):
                 1, mask_tokens_size
             )
 
+        tree_inputs = None
+        if self.training and (tree_survival_alpha > 0 or tree_rank_alpha > 0):
+            top_k = (
+                self.config.tree_loss_top_k
+                if tree_loss_top_k is None
+                else tree_loss_top_k
+            )
+            num_tree_anchors = (
+                self.config.tree_loss_num_anchors
+                if tree_loss_num_anchors is None
+                else tree_loss_num_anchors
+            )
+            if num_tree_anchors <= 0:
+                raise ValueError(
+                    "Tree losses require tree_loss_num_anchors > 0; pass "
+                    "--tree-loss-num-anchors or save it in the draft config."
+                )
+            tree_inputs = build_tree_loss_inputs(
+                markov_head=self.markov_head,
+                base_logits=base_logits,
+                hidden_states=hidden_blocks,
+                aligned_target_logits=targets.view(num_blocks, block, -1),
+                anchor_token_ids=block_tokens[:, 0],
+                eval_mask=aligned_loss_mask.view(num_blocks, block),
+                anchor_valid=anchor_valid,
+                d2t=self.d2t if self.use_draft_vocab else None,
+                sample_from_anchor=self.config.sample_from_anchor,
+                top_k=top_k,
+                top_j=(
+                    self.config.tree_rank_top_j
+                    if tree_rank_top_j is None
+                    else tree_rank_top_j
+                ),
+                margin=(
+                    self.config.tree_rank_margin
+                    if tree_rank_margin is None
+                    else tree_rank_margin
+                ),
+                num_anchors_sub=num_tree_anchors,
+                max_nodes=(
+                    self.config.tree_loss_max_nodes
+                    if tree_loss_max_nodes is None
+                    else tree_loss_max_nodes
+                ),
+                hinge_cap=(
+                    self.config.tree_rank_hinge_cap
+                    if tree_rank_hinge_cap is None
+                    else tree_rank_hinge_cap
+                ),
+                grad_checkpoint=(
+                    self.config.tree_loss_grad_checkpoint
+                    if tree_loss_grad_checkpoint is None
+                    else tree_loss_grad_checkpoint
+                ),
+            )
+
         loss, metrics = compute_metrics(
             logits,
             targets,
@@ -196,5 +290,10 @@ class DSparkDraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             sample_from_anchor=self.config.sample_from_anchor,
+            tree_inputs=tree_inputs,
+            tree_survival_alpha=(
+                tree_survival_alpha if tree_inputs is not None else 0.0
+            ),
+            tree_rank_alpha=tree_rank_alpha if tree_inputs is not None else 0.0,
         )
         return None, loss, metrics
