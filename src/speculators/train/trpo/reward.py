@@ -22,22 +22,23 @@ class TrainTree:
     depth_topk: dict[int, list[int]]
 
 
-def merge_gold_path(
+def _lists_from_packed(
     packed: PackedTree,
-    *,
-    gold_token_ids: list[int],
-    top_k: int,
-) -> TrainTree:
-    """Attach a gold chain after packing. Dedup same-parent same-token."""
+) -> tuple[list[int], list[int], list[int], list[float]]:
     tokens = [int(x) for x in packed.tokens.detach().cpu().tolist()]
     # packed parent_indices use 0=anchor, i+1=node i → convert to list index / -1
     raw_parents = [int(x) for x in packed.parent_indices.detach().cpu().tolist()]
     parents = [(-1 if p <= 0 else p - 1) for p in raw_parents]
     depths = [int(x) for x in packed.depths.detach().cpu().tolist()]
     scores = [float(x) for x in packed.path_scores.detach().cpu().tolist()]
-    is_gold = [False] * len(tokens)
+    return tokens, parents, depths, scores
 
-    # Per-depth draft top-k by path_score among packed draft nodes.
+
+def _depth_topk(
+    depths: list[int],
+    scores: list[float],
+    top_k: int,
+) -> dict[int, list[int]]:
     by_depth: dict[int, list[int]] = {}
     for i, d in enumerate(depths):
         by_depth.setdefault(d, []).append(i)
@@ -45,8 +46,57 @@ def merge_gold_path(
     for d, idxs in by_depth.items():
         idxs_sorted = sorted(idxs, key=lambda i: scores[i], reverse=True)
         depth_topk[d] = idxs_sorted[: max(1, int(top_k))]
+    return depth_topk
 
-    # Walk / extend gold chain from anchor.
+
+def train_tree_from_packed(packed: PackedTree, *, top_k: int) -> TrainTree:
+    """Packed draft tree only — no gold injection."""
+    tokens, parents, depths, scores = _lists_from_packed(packed)
+    return TrainTree(
+        tokens=tokens,
+        parents=parents,
+        depths=depths,
+        path_scores=scores,
+        is_gold=[False] * len(tokens),
+        depth_topk=_depth_topk(depths, scores, top_k),
+    )
+
+
+def packed_gold_prefix_len(packed: PackedTree, gold_token_ids: list[int]) -> int:
+    """How many leading gold tokens are already in the packed tree (merge 前)."""
+    tokens, parents, depths, _scores = _lists_from_packed(packed)
+    parent_idx = -1
+    matched = 0
+    for depth, gold_tok in enumerate(gold_token_ids):
+        found = None
+        for i, (t, p, dg) in enumerate(zip(tokens, parents, depths, strict=True)):
+            if p == parent_idx and t == int(gold_tok) and dg == depth:
+                found = i
+                break
+        if found is None:
+            break
+        parent_idx = found
+        matched += 1
+    return matched
+
+
+def merge_gold_path(
+    packed: PackedTree,
+    *,
+    gold_token_ids: list[int],
+    top_k: int,
+) -> TrainTree:
+    """Attach a gold chain after packing. Dedup same-parent same-token.
+
+    Kept for tests / analysis. Training PG no longer uses the merged tree.
+    """
+    tree = train_tree_from_packed(packed, top_k=top_k)
+    tokens = list(tree.tokens)
+    parents = list(tree.parents)
+    depths = list(tree.depths)
+    scores = list(tree.path_scores)
+    is_gold = list(tree.is_gold)
+
     parent_idx = -1
     for depth, gold_tok in enumerate(gold_token_ids):
         existing = None
@@ -58,12 +108,10 @@ def merge_gold_path(
             tokens.append(int(gold_tok))
             parents.append(parent_idx)
             depths.append(depth)
-            # Gold path_score unused for packing; place high for stable ties.
             scores.append(0.0)
             is_gold.append(True)
             parent_idx = len(tokens) - 1
         else:
-            # Draft already proposed the gold token — still mark for G_d / CE.
             is_gold[existing] = True
             parent_idx = existing
 
@@ -73,7 +121,7 @@ def merge_gold_path(
         depths=depths,
         path_scores=scores,
         is_gold=is_gold,
-        depth_topk=depth_topk,
+        depth_topk=tree.depth_topk,
     )
 
 

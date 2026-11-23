@@ -15,22 +15,29 @@ export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 MODEL="/home/z50062551/weights/Qwen3-4B"
 FROM_PRETRAINED="${FROM_PRETRAINED:-/home/z50062551/weights/dspark_qwen3_4b_block7_speculators}"
 DATA_PATH="/home/z50062551/datasets/perfectblend_qwen3_4b_5k_processed"
-OUTPUT_DIR="/home/z50062551/speculators/output/trpo_qwen3_4b_perfectblend_5k_trial"
+OUTPUT_DIR="${OUTPUT_DIR:-/home/z50062551/speculators/output/trpo_qwen3_4b_perfectblend_5k_cov_pg}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 
 SEQ_LENGTH=2048
-EPOCHS=1
-LR=6e-4
+EPOCHS="${EPOCHS:-1}"
+# Continued finetune of a pretrained DSpark draft; much smaller than CE 6e-4.
+LR=3e-5
+OPTIMIZER="${OPTIMIZER:-adamw}"
 LOGGER="tensorboard"
 
 BLOCK_SIZE=7
-# Backbone samples this many anchors; TRPO builds a tree on each of them.
+# Backbone samples this many anchors; TRPO expands and packs a tree on each.
 MAX_ANCHORS=256
 MAX_TRPO_ANCHORS=256
 TREE_TOP_K=4
 TREE_MAX_NODES=16
 TREE_PACK_MODE=leaf-up
-LAMBDA_CE=0.1
+# Gold-path CE + live-parent coverage + packed-only PG (no gold merge).
+LAMBDA_CE=1.0
+LAMBDA_PG=0.1
+LAMBDA_COV=0.1
+LAMBDA_RANK=0.0
+REWARD_GAMMA=4.0
 MAX_STEPS="${MAX_STEPS:-20}"
 TARGET_LAYER_IDS="1 9 17 25 33"
 DRAFT_ATTN_IMPL="sdpa"
@@ -59,6 +66,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
   --log-dir "$OUTPUT_DIR/logs" \
   --epochs "$EPOCHS" \
   --lr "$LR" \
+  --optimizer "$OPTIMIZER" \
   --logger "$LOGGER" \
   --total-seq-len "$SEQ_LENGTH" \
   --speculator-type dspark \
@@ -70,6 +78,10 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
   --tree-max-nodes "$TREE_MAX_NODES" \
   --tree-pack-mode "$TREE_PACK_MODE" \
   --lambda-ce "$LAMBDA_CE" \
+  --lambda-pg "$LAMBDA_PG" \
+  --lambda-cov "$LAMBDA_COV" \
+  --lambda-rank "$LAMBDA_RANK" \
+  --dflash-decay-gamma "$REWARD_GAMMA" \
   --max-steps "$MAX_STEPS" \
   --draft-attn-impl "$DRAFT_ATTN_IMPL" \
   --target-layer-ids $TARGET_LAYER_IDS \

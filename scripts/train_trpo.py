@@ -2,8 +2,13 @@
 """Independent TRPO trainer entrypoint.
 
 Reuses ``scripts/train.py`` setup (data, vLLM hidden states, DDP Trainer) but
-replaces the draft ``forward`` with the TRPO objective. Existing CE/DSpark
+replaces the draft ``forward`` with a TRPO objective. Existing CE/DSpark
 training via ``scripts/train.py`` is unchanged.
+
+Modes:
+  * ``tree`` (default): expand + DeepTree pack + CE/coverage/PG
+  * ``slot-ref``: no tree; slot top-k rewards with frozen reference draft
+  * ``gold-tree``: eval-protocol tree, clipped PPO on gold A/B (deep-first R_d) + DSpark CE/TV
 """
 
 from __future__ import annotations
@@ -22,13 +27,27 @@ if str(_SCRIPTS) not in sys.path:
 
 import train as train_script  # noqa: E402
 
-from speculators.train.trpo.step import compute_trpo_batch_loss  # noqa: E402
+from speculators.train.trpo.gold_tree import (  # noqa: E402
+    compute_gold_tree_ppo_batch_loss,
+)
+from speculators.train.trpo.step import (  # noqa: E402
+    TRPO_METRIC_KEYS,
+    compute_slot_ref_batch_loss,
+    compute_trpo_batch_loss,
+)
 
 logger = logging.getLogger("speculators")
 
 
 def _parse_args():
     pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument(
+        "--trpo-mode",
+        type=str,
+        default="tree",
+        choices=["tree", "slot-ref", "gold-tree"],
+        help="tree: expand/pack TRPO; slot-ref: slot top-k; gold-tree: A/B PPO.",
+    )
     pre.add_argument("--tree-top-k", type=int, default=4)
     pre.add_argument("--tree-max-nodes", type=int, default=32)
     pre.add_argument(
@@ -37,8 +56,46 @@ def _parse_args():
         default="leaf-up",
         choices=["leaf-up", "score"],
     )
-    pre.add_argument("--lambda-ce", type=float, default=0.1)
+    pre.add_argument("--lambda-ce", type=float, default=1.0)
+    pre.add_argument("--lambda-pg", type=float, default=0.1)
+    pre.add_argument("--lambda-cov", type=float, default=0.1)
+    pre.add_argument(
+        "--lambda-rank",
+        type=float,
+        default=0.0,
+        help="Unused gold-parent rank; kept for CLI compatibility (default 0).",
+    )
+    pre.add_argument(
+        "--kl-coef",
+        type=float,
+        default=0.1,
+        help="KL(π || π_ref) coefficient for slot-ref mode.",
+    )
+    pre.add_argument(
+        "--ref-model-path",
+        type=str,
+        default="",
+        help="Frozen reference draft path for slot-ref (default: --from-pretrained).",
+    )
     pre.add_argument("--max-trpo-anchors", type=int, default=8)
+    pre.add_argument(
+        "--dspark-omega",
+        type=float,
+        default=0.3,
+        help="Weight on DSpark CE/TV in gold-tree mode (L = L_tree + ω L_dspark).",
+    )
+    pre.add_argument(
+        "--ppo-clip-eps",
+        type=float,
+        default=0.5,
+        help="Gold-tree PPO: clamp ρ=π/π_ref to [1-ε, 1+ε]. 0 disables clip.",
+    )
+    pre.add_argument(
+        "--checkpoint-every-steps",
+        type=int,
+        default=0,
+        help="If >0, save a checkpoint every N optimizer steps (e.g. 500).",
+    )
     pre.add_argument(
         "--max-steps",
         type=int,
@@ -64,9 +121,22 @@ def _parse_args():
     return args
 
 
-def _install_trpo_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> None:
-    """Replace draft.forward with TRPO loss; keep other methods intact."""
+def _metric_bundle(loss: torch.Tensor, metrics: dict[str, float]) -> dict[str, torch.Tensor]:
+    counted = {}
+    device = loss.device
+    for key in TRPO_METRIC_KEYS:
+        counted[f"{key}_sum"] = torch.tensor(
+            float(metrics.get(key, 0.0)), device=device
+        )
+        counted[f"{key}_total"] = torch.ones((), device=device)
+    counted["loss_sum"] = torch.tensor(
+        float(metrics.get("trpo_loss", 0.0)), device=device
+    )
+    counted["loss_total"] = torch.ones((), device=device)
+    return counted
 
+
+def _install_tree_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> None:
     def forward(  # noqa: ANN001
         self,
         hidden_states,
@@ -77,7 +147,6 @@ def _install_trpo_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> N
         position_ids=None,
         **kwargs,
     ):
-        # Drop CE/DSpark loss kwargs that Trainer may still pass.
         for key in (
             "loss_config",
             "gamma",
@@ -102,31 +171,150 @@ def _install_trpo_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> N
             tree_max_nodes=trpo_cfg["tree_max_nodes"],
             tree_pack_mode=trpo_cfg["tree_pack_mode"],
             lambda_ce=trpo_cfg["lambda_ce"],
+            lambda_pg=trpo_cfg["lambda_pg"],
+            lambda_cov=trpo_cfg["lambda_cov"],
+            lambda_rank=trpo_cfg["lambda_rank"],
+            reward_gamma=trpo_cfg["reward_gamma"],
         )
-        # Trainer all-reduces metric values, so they must be tensors.
-        counted = {}
-        device = loss.device
-        for key, value in metrics.items():
-            counted[f"{key}_sum"] = torch.tensor(float(value), device=device)
-            counted[f"{key}_total"] = torch.ones((), device=device)
-        counted["loss_sum"] = torch.tensor(
-            float(metrics.get("trpo_loss", 0.0)), device=device
-        )
-        counted["loss_total"] = torch.ones((), device=device)
-        return None, loss, counted
+        return None, loss, _metric_bundle(loss, metrics)
 
-    # Bind as unbound function then assign — works for SpeculatorModel instance.
     draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
     logger.info(
-        "Installed TRPO forward (pack=%s top_k=%s max_nodes=%s max_trpo_anchors=%s)",
+        "Installed tree TRPO forward (pack=%s top_k=%s max_nodes=%s "
+        "max_trpo_anchors=%s lambda_ce=%s lambda_pg=%s lambda_cov=%s)",
         trpo_cfg["tree_pack_mode"],
         trpo_cfg["tree_top_k"],
         trpo_cfg["tree_max_nodes"],
         trpo_cfg["max_trpo_anchors"],
+        trpo_cfg["lambda_ce"],
+        trpo_cfg["lambda_pg"],
+        trpo_cfg["lambda_cov"],
     )
 
 
+def _install_slot_ref_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> None:
+    def forward(  # noqa: ANN001
+        self,
+        hidden_states,
+        input_ids,
+        loss_mask,
+        verifier_last_hidden_states,
+        document_ids,
+        position_ids=None,
+        **kwargs,
+    ):
+        for key in (
+            "loss_config",
+            "gamma",
+            "confidence_head_alpha",
+            "per_position_loss_weight",
+            "dpace_alpha",
+            "max_anchors",
+        ):
+            kwargs.pop(key, None)
+
+        ref = getattr(self, "_trpo_ref_model", None)
+        if ref is not None:
+            # Keep reference on the same device as the batch (not under DDP).
+            ref_param = next(ref.parameters(), None)
+            if ref_param is not None and ref_param.device != hidden_states.device:
+                ref.to(hidden_states.device)
+            ref.eval()
+
+        loss, metrics = compute_slot_ref_batch_loss(
+            self,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            loss_mask=loss_mask,
+            verifier_last_hidden_states=verifier_last_hidden_states,
+            document_ids=document_ids,
+            position_ids=position_ids,
+            max_anchors=trpo_cfg["max_anchors"],
+            max_trpo_anchors=trpo_cfg["max_trpo_anchors"],
+            tree_top_k=trpo_cfg["tree_top_k"],
+            reward_gamma=trpo_cfg["reward_gamma"],
+            kl_coef=trpo_cfg["kl_coef"],
+        )
+        return None, loss, _metric_bundle(loss, metrics)
+
+    draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
+    logger.info(
+        "Installed slot-ref TRPO forward (top_k=%s max_trpo_anchors=%s "
+        "kl_coef=%s reward_gamma=%s)",
+        trpo_cfg["tree_top_k"],
+        trpo_cfg["max_trpo_anchors"],
+        trpo_cfg["kl_coef"],
+        trpo_cfg["reward_gamma"],
+    )
+
+
+def _install_gold_tree_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> None:
+    def forward(  # noqa: ANN001
+        self,
+        hidden_states,
+        input_ids,
+        loss_mask,
+        verifier_last_hidden_states,
+        document_ids,
+        position_ids=None,
+        **kwargs,
+    ):
+        loss_config = kwargs.pop("loss_config", trpo_cfg.get("loss_config"))
+        for key in (
+            "gamma",
+            "confidence_head_alpha",
+            "per_position_loss_weight",
+            "dpace_alpha",
+            "max_anchors",
+        ):
+            kwargs.pop(key, None)
+        ref = getattr(self, "_trpo_ref_model", None)
+        if ref is not None:
+            ref_param = next(ref.parameters(), None)
+            if ref_param is not None and ref_param.device != hidden_states.device:
+                ref.to(hidden_states.device)
+            ref.eval()
+        loss, metrics = compute_gold_tree_ppo_batch_loss(
+            self,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            loss_mask=loss_mask,
+            verifier_last_hidden_states=verifier_last_hidden_states,
+            document_ids=document_ids,
+            position_ids=position_ids,
+            max_anchors=trpo_cfg["max_anchors"],
+            max_trpo_anchors=trpo_cfg["max_trpo_anchors"],
+            tree_top_k=trpo_cfg["tree_top_k"],
+            tree_max_nodes=trpo_cfg["tree_max_nodes"],
+            tree_pack_mode=trpo_cfg["tree_pack_mode"],
+            reward_gamma=trpo_cfg["reward_gamma"],
+            dspark_omega=trpo_cfg["dspark_omega"],
+            ppo_clip_eps=trpo_cfg["ppo_clip_eps"],
+            loss_config=loss_config,
+        )
+        return None, loss, _metric_bundle(loss, metrics)
+
+    draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
+    logger.info(
+        "Installed gold-tree PPO forward (top_k=%s max_nodes=%s "
+        "max_trpo_anchors=%s omega=%s clip_eps=%s deep_reward=True)",
+        trpo_cfg["tree_top_k"],
+        trpo_cfg["tree_max_nodes"],
+        trpo_cfg["max_trpo_anchors"],
+        trpo_cfg["dspark_omega"],
+        trpo_cfg["ppo_clip_eps"],
+    )
+
+
+def _freeze_ref(model: torch.nn.Module) -> torch.nn.Module:
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+    return model
+
+
 def _patch_build_and_trainer(args: argparse.Namespace) -> None:
+    mode = str(getattr(args, "trpo_mode", "tree"))
     trpo_cfg = {
         "max_anchors": int(args.max_anchors),
         "max_trpo_anchors": int(args.max_trpo_anchors),
@@ -134,19 +322,49 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
         "tree_max_nodes": int(args.tree_max_nodes),
         "tree_pack_mode": str(args.tree_pack_mode),
         "lambda_ce": float(args.lambda_ce),
+        "lambda_pg": float(args.lambda_pg),
+        "lambda_cov": float(args.lambda_cov),
+        "lambda_rank": float(args.lambda_rank),
+        "reward_gamma": float(getattr(args, "dflash_decay_gamma", 4.0)),
+        "kl_coef": float(getattr(args, "kl_coef", 0.1)),
+        "dspark_omega": float(getattr(args, "dspark_omega", 0.3)),
+        "ppo_clip_eps": float(getattr(args, "ppo_clip_eps", 0.5)),
+        "mode": mode,
     }
     max_steps = int(getattr(args, "max_steps", 0) or 0)
+    ckpt_every = int(getattr(args, "checkpoint_every_steps", 0) or 0)
+    ref_path = str(getattr(args, "ref_model_path", "") or "").strip()
+    if not ref_path:
+        ref_path = str(getattr(args, "from_pretrained", "") or "").strip()
 
     orig_build = train_script.build_draft_model
 
     def build_draft_model(*a, **kw):  # noqa: ANN001
         model = orig_build(*a, **kw)
-        _install_trpo_forward(model, trpo_cfg)
+        if mode in ("slot-ref", "gold-tree"):
+            if not ref_path:
+                raise ValueError(
+                    f"{mode} mode needs --ref-model-path or --from-pretrained"
+                )
+            saved_from = args.from_pretrained
+            args.from_pretrained = ref_path
+            try:
+                ref = orig_build(*a, **kw)
+            finally:
+                args.from_pretrained = saved_from
+            object.__setattr__(model, "_trpo_ref_model", _freeze_ref(ref))
+            if mode == "slot-ref":
+                _install_slot_ref_forward(model, trpo_cfg)
+            else:
+                _install_gold_tree_forward(model, trpo_cfg)
+            logger.info("Attached frozen reference draft from %s", ref_path)
+        else:
+            _install_tree_forward(model, trpo_cfg)
         return model
 
     train_script.build_draft_model = build_draft_model  # type: ignore[assignment]
 
-    # Confidence head is unused by TRPO; allow unused params under DDP.
+    # Confidence head / unused params under DDP.
     from torch.nn.parallel import DistributedDataParallel as _DDP
     from speculators.train import trainer as trainer_mod
 
@@ -158,16 +376,22 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
 
     trainer_mod.DistributedDataParallel = _ddp_unused_ok  # type: ignore[misc,assignment]
 
+    if ckpt_every > 0:
+        orig_sched = trainer_mod.Trainer._schedulers_step
+
+        def _schedulers_step_and_ckpt(self):  # noqa: ANN001
+            orig_sched(self)
+            # ``global_step`` is incremented after ``_schedulers_step``.
+            completed = int(self.global_step) + 1
+            if completed % ckpt_every != 0:
+                return
+            logger.info("Saving step checkpoint step%s", completed)
+            _save_periodic_checkpoint(self, completed)
+
+        trainer_mod.Trainer._schedulers_step = _schedulers_step_and_ckpt  # type: ignore[assignment]
+        logger.info("Will save weights every %s optimizer steps", ckpt_every)
+
     if max_steps > 0:
-        from speculators.train import trainer as trainer_mod
-
-        orig_train_epoch = trainer_mod.Trainer.train_epoch
-
-        def train_epoch(self, epoch):  # noqa: ANN001
-            # Run original but stop early via monkeypatched loop body.
-            return _train_epoch_with_max_steps(self, epoch, max_steps, orig_train_epoch)
-
-        # Simpler: wrap run_training
         orig_run = trainer_mod.Trainer.run_training
 
         def run_training(self):  # noqa: ANN001
@@ -176,7 +400,28 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
             return _run_training_max_steps(self, orig_run)
 
         trainer_mod.Trainer.run_training = run_training  # type: ignore[assignment]
-        del train_epoch  # placeholder kept for clarity
+
+
+def _save_periodic_checkpoint(trainer, completed_step: int) -> None:
+    """Save a mid-epoch checkpoint. Must be invoked on every rank.
+
+    ``SingleGPUCheckpointer.save_checkpoint`` and ``save_scheduler_state_dict``
+    are both ``@_rank0_only``: rank 0 writes, then **every** rank hits the
+    decorator's ``dist.barrier()``. The step-500 crash wrapped those calls in
+    ``if rank == 0`` and added a second barrier, so the two ranks waited on
+    different collectives until HCCL timed out.
+
+    Route through ``Trainer.maybe_save_checkpoint`` (same path as the official
+    mid-epoch saver) so the directory is the integer epoch, ``training_state.json``
+    is written, and resume can skip back to this step.
+    """
+    epoch = int(getattr(trainer, "current_epoch", 0) or 0)
+    old_gs = trainer.global_step
+    trainer.global_step = completed_step
+    try:
+        trainer.maybe_save_checkpoint(epoch, local_step=completed_step)
+    finally:
+        trainer.global_step = old_gs
 
 
 def _run_training_max_steps(trainer, orig_run):  # noqa: ANN001
@@ -233,7 +478,8 @@ def main():
     args = _parse_args()
     _patch_build_and_trainer(args)
     logger.info(
-        "Launching TRPO via train.main (speculator=%s data=%s)",
+        "Launching TRPO via train.main (mode=%s speculator=%s data=%s)",
+        getattr(args, "trpo_mode", "tree"),
         args.speculator_type,
         args.data_path,
     )

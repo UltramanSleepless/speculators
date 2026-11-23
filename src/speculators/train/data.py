@@ -518,6 +518,29 @@ class SampleFileDataset(BaseDataset):
         )
 
 
+def _supervised_window(
+    seq_len: int,
+    take: int,
+    loss_mask: torch.Tensor | None,
+) -> tuple[int, int]:
+    """Pick a length-``take`` slice of a sample.
+
+    Default is the prefix so existing packing behavior is unchanged. If that
+    prefix has no supervised tokens, keep the suffix instead so truncated long
+    prompts still retain the response.
+    """
+    if take <= 0:
+        return 0, 0
+    if take >= seq_len:
+        return 0, seq_len
+    if loss_mask is None:
+        return 0, take
+    mask = loss_mask.reshape(-1)[:seq_len]
+    if int(mask[:take].sum().item()) > 0:
+        return 0, take
+    return seq_len - take, seq_len
+
+
 def create_collate_fn(
     max_len: int,
     hidden_size: int,
@@ -540,10 +563,27 @@ def create_collate_fn(
                 empty = preprocess(empty)
             batch = [empty]
 
+        # Decide one [start, take) window per sample so every tensor is sliced
+        # identically. Drop samples that no longer fit in the remaining budget.
+        windows: list[tuple[int, int, int]] = []
+        remaining = max_len
+        for i, sample in enumerate(batch):
+            if remaining <= 0:
+                break
+            seq_len = int(sample["input_ids"].shape[0])  # type: ignore[index]
+            take = min(seq_len, remaining)
+            start, end = _supervised_window(
+                seq_len, take, sample.get("loss_mask")  # type: ignore[union-attr]
+            )
+            take = end - start
+            if take <= 0:
+                continue
+            windows.append((i, start, take))
+            remaining -= take
+
         collated_data = {}
         for key in batch[0]:  # type: ignore[union-attr]
             if key == "lengths":
-                collated_data[key] = torch.cat([b[key] for b in batch], dim=0)  # type: ignore[index]
                 continue
             # one copy per sample: preallocated buffer, hidden states cast during write
             first = batch[0][key]  # type: ignore[index]
@@ -552,29 +592,14 @@ def create_collate_fn(
                 (max_len, *first.shape[1:]), dtype=buffer_dtype, device=first.device
             )
             offset = 0
-            for b in batch:
-                tensor = b[key]  # type: ignore[index]
-                num_rows = min(tensor.shape[0], max_len - offset)
-                out[offset : offset + num_rows] = tensor[:num_rows]
-                offset += num_rows
-                if offset == max_len:
-                    break
+            for i, start, take in windows:
+                tensor = batch[i][key]  # type: ignore[index]
+                out[offset : offset + take] = tensor[start : start + take]
+                offset += take
             collated_data[key] = out.unsqueeze(0)
             # shape: [1, max_len, ...]
 
-        # Include lengths until while they fit in max_len
-        # The last included length is (if necessary) truncated
-        # Any additional lengths are discarded
-        lengths = collated_data.pop("lengths")
-        new_lengths = []
-        cum_length = 0
-        for length in lengths:
-            if length + cum_length >= max_len:
-                new_lengths.append(max_len - cum_length)
-                break
-            new_lengths.append(length)
-            cum_length += length
-        lengths = torch.tensor(new_lengths, dtype=torch.long)
+        lengths = torch.tensor([take for _, _, take in windows], dtype=torch.long)
 
         # Create document_ids: maps each position to its document index, -1 for padding
         document_ids = torch.repeat_interleave(

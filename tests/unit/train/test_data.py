@@ -13,6 +13,7 @@ from speculators.models.eagle3.data import shift_batch
 from speculators.train.data import (
     ArrowDataset,
     SampleFileDataset,
+    _supervised_window,
     create_collate_fn,
     standardize_data_v1,
 )
@@ -277,6 +278,53 @@ def test_collate_fn_length_truncation():
     ]:
         assert collated[key].shape[0] == 1
         assert collated[key].shape[1] == max_len
+
+
+def test_supervised_window_keeps_prefix_when_it_has_loss():
+    loss_mask = torch.tensor([0, 1, 0, 0], dtype=torch.long)
+    assert _supervised_window(4, 2, loss_mask) == (0, 2)
+
+
+def test_supervised_window_falls_back_to_suffix_when_prefix_has_no_loss():
+    loss_mask = torch.tensor([0, 0, 0, 1, 1], dtype=torch.long)
+    assert _supervised_window(5, 3, loss_mask) == (2, 5)
+
+
+def test_collate_fn_keeps_supervised_suffix_when_prefix_has_no_loss():
+    """Long prompt + short response: keep the response, not the prompt prefix."""
+    max_len = 4
+    hidden_size = 2
+    num_target_layers = 3
+    collate_fn = create_collate_fn(
+        max_len, hidden_size, num_target_layers=num_target_layers, dtype=torch.float32
+    )
+    seq_len = 8
+    hidden = torch.arange(seq_len * num_target_layers * hidden_size, dtype=torch.float32)
+    hidden = hidden.view(seq_len, num_target_layers * hidden_size)
+    verifier = torch.arange(seq_len * hidden_size, dtype=torch.float32).view(
+        seq_len, hidden_size
+    )
+    batch = [
+        {
+            "input_ids": torch.arange(seq_len, dtype=torch.long),
+            "hidden_states": hidden,
+            "verifier_last_hidden_states": verifier,
+            "loss_mask": torch.tensor([0, 0, 0, 0, 0, 1, 1, 1], dtype=torch.long),
+            "lengths": torch.tensor([seq_len], dtype=torch.long),
+            "position_ids": torch.arange(seq_len, dtype=torch.long),
+        }
+    ]
+
+    collated = collate_fn(batch)
+
+    assert torch.equal(collated["input_ids"][0, :4], torch.tensor([4, 5, 6, 7]))
+    assert torch.equal(collated["loss_mask"][0, :4], torch.tensor([0, 1, 1, 1]))
+    assert torch.equal(collated["position_ids"][0, :4], torch.tensor([4, 5, 6, 7]))
+    assert torch.equal(collated["hidden_states"][0], hidden[4:])
+    assert torch.equal(collated["verifier_last_hidden_states"][0], verifier[4:])
+    assert torch.equal(
+        collated["document_ids"], torch.tensor([[0, 0, 0, 0]], dtype=torch.long)
+    )
 
 
 def test_dataset_getitem_v1_format(tmp_path: Path):
