@@ -149,6 +149,7 @@ def create_transformer_layer_config(  # noqa: C901
     full_attention_indices: list[int],
     mrope_full_head_hack: bool = True,
     trust_remote_code: bool = False,
+    head_dim: int | None = None,
 ) -> PretrainedConfig:
     if draft_arch not in DRAFT_ARCH_CONFIGS:
         raise ValueError(
@@ -198,7 +199,11 @@ def create_transformer_layer_config(  # noqa: C901
             "nor 'hidden_activation'"
         )
 
-    head_dim = _resolve_draft_head_dim(verifier_config, raw_verifier_config)
+    # An explicit head_dim (e.g. --draft-head-dim 192) overrides the
+    # verifier-inherited value; None keeps the previous inherit behavior.
+    if head_dim is not None and head_dim <= 0:
+        raise ValueError(f"head_dim must be positive, got {head_dim}")
+    head_dim = head_dim or _resolve_draft_head_dim(verifier_config, raw_verifier_config)
     num_attention_heads = verifier_config.num_attention_heads
     num_key_value_heads = verifier_config.num_key_value_heads
 
@@ -569,6 +574,7 @@ def build_draft_model(
                 full_attention_indices=full_attention_indices,
                 mrope_full_head_hack=args.draft_mrope_full_head_hack,
                 trust_remote_code=args.trust_remote_code,
+                head_dim=args.draft_head_dim,
             )
 
         args.mask_token_id = resolve_mask_token_id(
@@ -787,6 +793,7 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
     "draft_hidden_act": "--draft-hidden-act",
     "sliding_window": "--sliding-window",
     "full_attention_indices": "--full-attention-indices",
+    "draft_head_dim": "--draft-head-dim",
 }
 
 
@@ -1010,6 +1017,16 @@ def parse_args():  # noqa: C901
     parser.add_argument("--log-dir", type=str, default="./logs")
     parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--num-layers", type=int, default=1)
+    parser.add_argument(
+        "--draft-head-dim",
+        type=int,
+        default=None,
+        help=(
+            "Draft attention head dim (from-scratch only; conflicts with "
+            "--from-pretrained). Default: inherit the verifier's head_dim "
+            "(128 for Qwen3)."
+        ),
+    )
     parser.add_argument(
         "--draft-arch",
         type=str,

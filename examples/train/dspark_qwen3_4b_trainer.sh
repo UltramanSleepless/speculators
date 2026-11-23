@@ -44,6 +44,10 @@ MAX_ANCHORS=512
 # config.json instead and --num-layers conflicts with it (the script adds it
 # automatically only in from-scratch mode).
 NUM_LAYERS="${NUM_LAYERS:-5}"
+# Draft attention head dim, from-scratch only. 192 matches the TreeSpark
+# sweep finding (a clear training improvement over the verifier-inherited
+# 128); set DRAFT_HEAD_DIM=128 to restore the inherited default.
+DRAFT_HEAD_DIM="${DRAFT_HEAD_DIM:-192}"
 # Full verifier vocab for Qwen3-4B; set lower only if you built a reduced mapping.
 DRAFT_VOCAB_SIZE=""
 TARGET_LAYER_IDS="1 9 17 25 33"
@@ -79,7 +83,7 @@ if [[ -n "$FROM_PRETRAINED" ]]; then
   EXTRA_ARGS+=(--from-pretrained "$FROM_PRETRAINED")
 else
   # From scratch (no dspark weight init): define the draft on the CLI.
-  EXTRA_ARGS+=(--num-layers "$NUM_LAYERS")
+  EXTRA_ARGS+=(--num-layers "$NUM_LAYERS" --draft-head-dim "$DRAFT_HEAD_DIM")
 fi
 if [[ -n "$DRAFT_VOCAB_SIZE" ]]; then
   EXTRA_ARGS+=(--draft-vocab-size "$DRAFT_VOCAB_SIZE")
