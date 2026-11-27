@@ -1067,8 +1067,8 @@ def parse_args():
         default="kl_div",
         help=(
             "Loss function specification. Pass a name for a single loss "
-            "(kl_div, rkl, jsd, ce, tv, nla, lk_hybrid) or a JSON dict for a weighted "
-            'combination, e.g. \'{"ce": 0.1, "tv": 0.9}\'.'
+            "(kl_div, rkl, jsd, ce, tv, nla, lk_hybrid, topk_atom_fkl) or a JSON "
+            "dict for a weighted combination, e.g. '{\"ce\": 0.1, \"tv\": 0.9}'."
         ),
     )
     parser.add_argument(
@@ -1168,10 +1168,10 @@ def parse_args():
     # D-Pace specific arguments (loss weight option + smoothing)
     parser.add_argument(
         "--per-position-loss-weight",
-        choices=["fixed-exp-decay", "dpace"],
+        choices=["fixed-exp-decay", "dpace", "deep-exp-decay"],
         default="fixed-exp-decay",
-        help="Per-position loss weight option for D-PACE support"
-        "default: fixed-exp-decay",
+        help="Per-position loss weight: shallow exp decay, D-PACE, or deep-first "
+        "exp decay matching TRPO deep_slot_reward (default: fixed-exp-decay)",
     )
     parser.add_argument(
         "--dpace-alpha",

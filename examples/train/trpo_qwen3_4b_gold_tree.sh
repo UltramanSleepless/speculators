@@ -1,6 +1,6 @@
 #!/bin/bash
 # Gold-tree clipped PPO (A/B per depth, deep-first R_d) + DSpark CE/TV.
-# 4 NPUs total: vLLM target on 1,2 ; draft train on 3,4.
+# 6 NPUs total: vLLM target on 1,2 ; draft train on 3,4,5,6.
 # Prerequisites: vLLM server already running (dspark_qwen3_4b_server.sh).
 # Run inside container: dspark-qwen34b-train
 #
@@ -29,9 +29,9 @@ LOGGER="tensorboard"
 
 BLOCK_SIZE=7
 MAX_ANCHORS=256
-MAX_TRPO_ANCHORS=32
+MAX_TRPO_ANCHORS=64
 TREE_TOP_K=4
-TREE_MAX_NODES=16
+TREE_MAX_NODES=32
 TREE_PACK_MODE=leaf-up
 DSPARK_OMEGA=0.3
 REWARD_GAMMA=4.0
@@ -44,9 +44,9 @@ DRAFT_ATTN_IMPL="sdpa"
 MARKOV_RANK=256
 MARKOV_HEAD_TYPE="vanilla"
 
-# 4 cards total with vLLM on 1,2.
-TRAIN_NPUS="${TRAIN_NPUS:-3,4}"
-NUM_TRAIN_NPUS="${NUM_TRAIN_NPUS:-2}"
+# 2+4 cards: vLLM on 1,2 ; train on 3,4,5,6.
+TRAIN_NPUS="${TRAIN_NPUS:-3,4,5,6}"
+NUM_TRAIN_NPUS="${NUM_TRAIN_NPUS:-4}"
 
 cd /home/z50062551/speculators
 mkdir -p "$OUTPUT_DIR/logs" "$OUTPUT_DIR/checkpoints"

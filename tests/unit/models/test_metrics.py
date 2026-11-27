@@ -8,6 +8,7 @@ import torch
 from speculators.models.metrics import (
     ce_loss,
     compute_accuracy_single_step,
+    deep_exp_loss_decay,
     dflash_loss_decay,
     exp_loss_decay,
     js_div_loss,
@@ -18,6 +19,7 @@ from speculators.models.metrics import (
     nla_loss_fused_or_eager,
     resolve_loss_config,
     reverse_kl_div_loss,
+    topk_atom_fkl_loss,
     tv_loss,
     tv_loss_fused_or_eager,
 )
@@ -95,6 +97,55 @@ class TestKLDivLoss:
         torch.manual_seed(0)
         loss_random = kl_div_loss(torch.randn(1, 4, 8), torch.randn(1, 4, 8))
         assert (loss_random >= -1e-6).all()
+
+
+class TestTopkAtomFklLoss:
+    def test_identical_zero_and_random_nonnegative(self):
+        x = torch.randn(1, 4, 32)
+        assert topk_atom_fkl_loss(x, x).sum().item() == pytest.approx(0.0, abs=1e-4)
+        torch.manual_seed(0)
+        loss_random = topk_atom_fkl_loss(torch.randn(1, 4, 32), torch.randn(1, 4, 32))
+        assert (loss_random >= -1e-6).all()
+
+    def test_equals_full_fkl_when_k_covers_vocab(self):
+        torch.manual_seed(0)
+        logits = torch.randn(1, 3, 16)
+        targets = torch.randn(1, 3, 16)
+        assert torch.allclose(
+            topk_atom_fkl_loss(logits, targets, top_k=16),
+            kl_div_loss(logits, targets),
+            atol=1e-5,
+        )
+
+    def test_atom_penalizes_mass_outside_teacher_topk(self):
+        """Matching the 16-way conditional is not enough if leftover mass differs."""
+        vocab = 32
+        p = torch.zeros(1, 1, vocab)
+        p[0, 0, :16] = 0.6 / 16
+        p[0, 0, 16:] = 0.4 / 16
+        q = torch.zeros(1, 1, vocab)
+        q[0, 0, :16] = 0.1 / 16
+        q[0, 0, 16:] = 0.9 / 16
+        targets = p.clamp_min(1e-8).log()
+        logits = q.clamp_min(1e-8).log()
+        lost = topk_atom_fkl_loss(logits, targets, top_k=16)
+        p_s = p[0, 0, :16]
+        q_s = q[0, 0, :16]
+        p_atom = 1.0 - p_s.sum()
+        q_atom = 1.0 - q_s.sum()
+        expected = (p_s * (p_s.log() - q_s.log())).sum() + p_atom * (
+            p_atom.log() - q_atom.log()
+        )
+        assert lost.shape == (1, 1)
+        assert lost.item() == pytest.approx(expected.item(), abs=1e-4)
+        assert lost.item() > 0.1
+
+    def test_resolve_topk_atom_fkl(self):
+        assert resolve_loss_config("topk_atom_fkl")["topk_atom_fkl"][0] is (
+            topk_atom_fkl_loss
+        )
+        mixed = resolve_loss_config('{"ce": 0.1, "tv": 0.9}')
+        assert set(mixed) == {"ce", "tv"}
 
 
 class TestReverseKLDivLoss:
@@ -395,6 +446,16 @@ class TestDecayFunctions:
         )
         assert exp_loss_decay(torch.tensor(0.0), gamma=0.5).item() == pytest.approx(1.0)
 
+    def test_deep_exp_matches_trpo_deep_slot_reward(self):
+        """Last slot is 1.0; slot 0 is exp(-(B-1)/gamma); monotonic in depth."""
+        pos = torch.arange(7, dtype=torch.float)
+        w = deep_exp_loss_decay(pos, gamma=4.0, sample_from_anchor=True, block_size=7)
+        expected = torch.exp(-(6.0 - pos) / 4.0)
+        assert torch.allclose(w, expected)
+        assert w[-1].item() == pytest.approx(1.0)
+        assert w[0].item() == pytest.approx(expected[0].item())
+        assert (w[1:] > w[:-1]).all()
+
 
 class TestBf16GradientPrecision:
     """Guards the float32 softmax in the divergence losses.
@@ -423,6 +484,7 @@ class TestBf16GradientPrecision:
             tv_loss,
             neg_log_acceptance_loss,
             lk_hybrid_loss,
+            topk_atom_fkl_loss,
         ],
     )
     def test_divergence_loss_gradient_accurate_in_bf16(self, loss_fn):

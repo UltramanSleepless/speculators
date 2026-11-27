@@ -100,6 +100,35 @@ def kl_div_loss(
     return elementwise_loss  # noqa: RET504
 
 
+_TOPK_ATOM_K = 16
+
+
+def topk_atom_fkl_loss(
+    logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+    targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
+    *,
+    top_k: int = _TOPK_ATOM_K,
+):
+    """Forward KL on the teacher's top-k tokens plus one leftover-mass atom.
+
+    Support ``S`` is ``topk(softmax(targets), k)``; indices do not receive
+    gradient. Probabilities are **not** renormalized over ``S``. The extra bin
+    is the leftover mass ``1 - sum_S``, so the 17-way (or ``k+1``-way) simplex
+    keeps the same head/tail scale as the full vocabulary. Default ``k=16``.
+    """
+    draft_q = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
+    target_p = torch.nn.functional.softmax(targets, dim=-1, dtype=torch.float32)
+    vocab = int(target_p.shape[-1])
+    k = min(int(top_k), vocab)
+    p_sel, top_idx = target_p.topk(k, dim=-1)
+    q_sel = draft_q.gather(-1, top_idx)
+    p_atom = (1.0 - p_sel.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+    q_atom = (1.0 - q_sel.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+    p_17 = torch.cat([p_sel, p_atom], dim=-1).clamp_min(_EPS)
+    q_17 = torch.cat([q_sel, q_atom], dim=-1).clamp_min(_EPS)
+    return (p_17 * (p_17.log() - q_17.log())).sum(dim=-1)
+
+
 def reverse_kl_div_loss(
     logits: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
     targets: torch.Tensor,  # shape: [1, seq_len, draft_vocab_size]
@@ -317,6 +346,33 @@ def dflash_loss_decay(
     return decay_mult  # noqa: RET504
 
 
+def deep_exp_loss_decay(
+    pos_idx: torch.Tensor,
+    gamma: float,
+    sample_from_anchor: bool = True,
+    block_size: int | None = None,
+    **_kwargs,
+):
+    """Reverse of ``dflash_loss_decay``: deeper slots get larger weight.
+
+    Matches TRPO ``deep_slot_reward``: ``R_d = exp(-(max_d - d) / gamma)``.
+    Last draft slot in the block has weight 1; slot 0 is
+    ``exp(-(block_size - 1) / gamma)``. When ``sample_from_anchor`` is False
+    (DFlash), slot 0 is the anchor and is zeroed.
+    """
+    g = float(gamma) if float(gamma) > 0.0 else 4.0
+    if block_size is not None and int(block_size) > 0:
+        last = float(int(block_size) - 1)
+    elif pos_idx.numel():
+        last = float(pos_idx.max().item())
+    else:
+        last = 0.0
+    weights = torch.exp(-(last - pos_idx) / g)
+    if not sample_from_anchor:
+        weights = weights * (pos_idx != 0).to(weights.dtype)
+    return weights
+
+
 def exp_loss_decay(pos_idx: torch.Tensor, gamma: float, **_kwargs):
     """Compute simple exponential decay weights as gamma^pos_idx.
 
@@ -424,6 +480,7 @@ _LOSS_FN_MAP: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = 
     "tv": tv_loss_fused_or_eager,
     "nla": nla_loss_fused_or_eager,
     "lk_hybrid": lk_hybrid_loss,
+    "topk_atom_fkl": topk_atom_fkl_loss,
 }
 
 

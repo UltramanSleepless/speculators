@@ -2245,6 +2245,8 @@ def _worker_command(
         cmd.append("--trust-remote-code")
     if args.sample_from_anchor is not None:
         cmd.extend(["--sample-from-anchor", str(args.sample_from_anchor).lower()])
+    if getattr(args, "block_size", None) is not None:
+        cmd.extend(["--block-size", str(args.block_size)])
     if args.measure_base_speedup:
         cmd.extend(
             [
@@ -2379,6 +2381,10 @@ def run(args: argparse.Namespace) -> None:
     sample_from_anchor = _parse_bool_override(args.sample_from_anchor)
     if sample_from_anchor is not None:
         draft_config.sample_from_anchor = sample_from_anchor
+    if getattr(args, "block_size", None) is not None:
+        if int(args.block_size) < 1:
+            raise ValueError("--block-size must be >= 1")
+        draft_config.block_size = int(args.block_size)
     draft_attn_impl = _resolve_draft_attn_impl(args.device, args.draft_attn_impl)
     if draft_attn_impl is not None:
         draft_config.transformer_layer_config._attn_implementation = draft_attn_impl
@@ -2394,6 +2400,9 @@ def run(args: argparse.Namespace) -> None:
         t2d=t2d,
     )
     draft_model = draft_model.to(device).eval()
+    if getattr(args, "block_size", None) is not None:
+        draft_model.config.block_size = int(args.block_size)
+        draft_model.block_size = int(args.block_size)
     _ensure_loaded_vocab_mappings(draft_model, args)
     if getattr(draft_model, "correction_head", None) is not None:
         if not _is_preprojection_correction(draft_model):
@@ -2541,6 +2550,15 @@ def parse_args() -> argparse.Namespace:
         choices=["true", "false"],
         default=None,
         help="Override checkpoint config. Leave unset to use checkpoint value.",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help=(
+            "Override checkpoint block_size at eval time. Unset keeps the trained "
+            "value. Larger than the checkpoint is an untrained tail of the block."
+        ),
     )
     parser.add_argument("--ascend-devices", default=None)
     parser.add_argument("--worker-shard-index", type=int, default=None)

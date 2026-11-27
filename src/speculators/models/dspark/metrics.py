@@ -17,6 +17,7 @@ from speculators.models.metrics import (
     LossConfig,
     compound_loss,
     compute_accuracy_multi_step,
+    deep_exp_loss_decay,
     dflash_loss_decay,
     dpace_loss_decay,
 )
@@ -70,6 +71,13 @@ def compute_metrics(
             loss_mask=loss_mask,
             block_size=block_size,
             dpace_alpha=dpace_alpha,
+        )
+    elif per_position_loss_weight == "deep-exp-decay":
+        decay_fn = partial(
+            deep_exp_loss_decay,
+            gamma=gamma,
+            sample_from_anchor=sample_from_anchor,
+            block_size=block_size,
         )
     else:
         decay_fn = partial(
