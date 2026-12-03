@@ -16,7 +16,14 @@ from speculators.train.trpo.reward import (
     packed_gold_prefix_len,
     train_tree_from_packed,
 )
-from speculators.train.trpo.gold_tree import gold_tree_layer_loss
+from speculators.train.trpo.gold_tree import (
+    classify_first_miss,
+    gold_logit_rank,
+    local_listwise,
+    local_listwise_wide,
+    path_listwise,
+    sample_trpo_anchors,
+)
 from speculators.train.trpo.slot import (
     deep_slot_reward,
     slot_ref_topk_trpo_loss,
@@ -25,6 +32,7 @@ from speculators.train.trpo.slot import (
 )
 from speculators.train.trpo.step import (
     TRPO_METRIC_KEYS,
+    _gold_tokens_from_target_logits,
     compute_trpo_batch_loss,
     finalize_trpo_metrics,
 )
@@ -215,54 +223,109 @@ def test_slot_topk_balances_negatives_and_adds_ce():
     assert loss1.requires_grad
 
 
-def test_gold_tree_layer_a_and_b():
-    log_pi = torch.zeros(5, requires_grad=True)
-    with torch.no_grad():
-        log_pi.zero_()
-        log_pi[0] = 2.0
-        log_pi[1] = 1.0
-        log_pi[2] = 0.5
-    log_pi = torch.log_softmax(log_pi, dim=-1)
-    log_ref = torch.log_softmax(torch.zeros(5), dim=-1)
-    loss_a, case_a = gold_tree_layer_loss(
-        log_pi=log_pi,
-        log_ref=log_ref,
-        gold_draft_id=0,
-        tree_draft_ids=[0, 1, 2],
-        reward=1.0,
-    )
-    assert case_a == "A"
-    rho = torch.exp(log_pi - log_ref)
-    expected_a = -rho[0] + (rho[1] + rho[2]) / 2
-    assert float(loss_a.detach()) == pytest.approx(float(expected_a.detach()), abs=1e-5)
-    assert loss_a.requires_grad
+def test_gold_tree_local_and_path_listwise():
+    logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -3.0], requires_grad=True)
+    loss_miss, in_k = local_listwise(logits, gold_id=4, k=3)
+    assert not in_k
+    z_g = logits[4]
+    top = torch.tensor([2.0, 1.0, 0.5])
+    expected = torch.log1p(torch.exp(top - z_g).sum())
+    assert float(loss_miss.detach()) == pytest.approx(float(expected.detach()), abs=1e-5)
+    loss_miss.backward()
+    assert logits.grad is not None
+    # All three current top-k competitors get positive grad (loss grows with z_j).
+    assert float(logits.grad[0]) > 0
+    assert float(logits.grad[1]) > 0
+    assert float(logits.grad[2]) > 0
+    assert float(logits.grad[4]) < 0
 
-    loss_b, case_b = gold_tree_layer_loss(
-        log_pi=log_pi,
-        log_ref=log_ref,
-        gold_draft_id=4,
-        tree_draft_ids=[0, 1, 2],
-        reward=1.0,
+    logits_hit = torch.tensor([2.0, 1.0, 0.5, 0.0, -1.0], requires_grad=True)
+    loss_hit, in_hit = local_listwise(logits_hit, gold_id=0, k=3)
+    assert in_hit
+    # Competitors are the other current top-k slots, not gold itself.
+    expected_hit = torch.log1p(
+        torch.exp(torch.tensor([1.0, 0.5]) - logits_hit[0]).sum()
     )
-    assert case_b == "B"
-    expected_b = -rho[4] + rho[0] + (rho[1] + rho[2]) / 2
-    assert float(loss_b.detach()) == pytest.approx(float(expected_b.detach()), abs=1e-5)
+    assert float(loss_hit.detach()) == pytest.approx(
+        float(expected_hit.detach()), abs=1e-5
+    )
+    loss_hit.backward()
+    assert logits_hit.grad is not None
+    assert float(logits_hit.grad[0]) < 0
+    assert float(logits_hit.grad[1]) > 0
+    assert float(logits_hit.grad[2]) > 0
+    assert float(logits_hit.grad[3]) == pytest.approx(0.0, abs=1e-6)
 
-    loss_clip, case_clip = gold_tree_layer_loss(
-        log_pi=log_pi,
-        log_ref=log_ref,
-        gold_draft_id=0,
-        tree_draft_ids=[0, 1, 2],
-        reward=1.0,
-        clip_eps=0.5,
+    s_gold = torch.tensor(-1.5, requires_grad=True)
+    frontier = torch.tensor([-0.2, -0.5, -0.8, -1.2])
+    loss_path, in_path = path_listwise(s_gold, frontier)
+    # Live frontier is already kept-k; in iff S_g >= min(frontier).
+    assert not in_path
+    expected_path = torch.log1p(torch.exp(frontier - s_gold).sum())
+    assert float(loss_path.detach()) == pytest.approx(
+        float(expected_path.detach()), abs=1e-5
     )
-    assert case_clip == "A"
-    rho_clip = torch.clamp(rho, 0.5, 1.5)
-    expected_clip = -rho_clip[0] + (rho_clip[1] + rho_clip[2]) / 2
-    assert float(loss_clip.detach()) == pytest.approx(
-        float(expected_clip.detach()), abs=1e-5
-    )
-    assert float(loss_clip.detach()) != pytest.approx(float(expected_a.detach()), abs=1e-5)
+    assert loss_path.requires_grad
+
+    s_edge = torch.tensor(-1.0, requires_grad=True)
+    loss_edge, in_edge = path_listwise(s_edge, frontier)
+    assert in_edge
+    assert float(loss_edge.detach()) > 0.0
+
+    s_win = torch.tensor(-0.1, requires_grad=True)
+    loss_win, in_win = path_listwise(s_win, frontier)
+    assert in_win
+    assert float(loss_win.detach()) > 0.0
+
+
+def test_local_listwise_wide_beats_all_higher_logits():
+    logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -3.0], requires_grad=True)
+    loss, in_k, rank = local_listwise_wide(logits, gold_id=4, k=3)
+    assert not in_k
+    assert rank == 5
+    expected = torch.log1p(torch.exp(logits[:4] - logits[4]).sum())
+    assert float(loss.detach()) == pytest.approx(float(expected.detach()), abs=1e-5)
+    loss.backward()
+    assert logits.grad is not None
+    assert all(float(logits.grad[i]) > 0 for i in range(4))
+    assert float(logits.grad[4]) < 0
+
+    hit = torch.tensor([4.0, 1.0, 0.5, 0.0, -1.0], requires_grad=True)
+    loss_hit, in_hit, rank_hit = local_listwise_wide(hit, gold_id=0, k=3)
+    assert in_hit
+    assert rank_hit == 1
+    assert float(loss_hit.detach()) == pytest.approx(0.0, abs=1e-5)
+
+
+def test_gold_logit_rank_and_first_miss_reason():
+    logits = torch.tensor([2.0, 1.0, 0.5, 0.0, -3.0])
+    assert gold_logit_rank(logits, 0) == 1
+    assert gold_logit_rank(logits, 1) == 2
+    assert gold_logit_rank(logits, 4) == 5
+    assert classify_first_miss(
+        parent_in_frontier=False, in_local=True, in_path=True
+    ) == "parent"
+    assert classify_first_miss(
+        parent_in_frontier=True, in_local=False, in_path=True
+    ) == "local"
+    assert classify_first_miss(
+        parent_in_frontier=True, in_local=True, in_path=False
+    ) == "frontier"
+    assert classify_first_miss(
+        parent_in_frontier=True, in_local=True, in_path=True
+    ) == "pack"
+
+
+def test_sample_trpo_anchors_is_not_a_prefix_slice():
+    valid = torch.arange(200)
+    torch.manual_seed(0)
+    chosen = sample_trpo_anchors(valid, 128)
+    assert chosen.numel() == 128
+    assert chosen.unique().numel() == 128
+    prefix = torch.arange(128)
+    assert not torch.equal(chosen.sort().values, prefix)
+    full = sample_trpo_anchors(valid[:50], 128)
+    assert torch.equal(full, valid[:50])
 
 
 def test_slot_ref_uses_log_ratio_and_kl():
@@ -405,6 +468,41 @@ def test_finalize_trpo_metrics_frozen_schema():
     assert "trpo_cov" in empty
     assert "trpo_gold_in_topk" in empty
     assert "trpo_gold_prefix_packed" in empty
+    assert "trpo_gold_rank" in empty
+    assert "trpo_miss_local" in empty
+    assert "trpo_gold_agree" in empty
+    assert "trpo_d0_in_k" in empty
+    assert "trpo_d6_miss" in empty
+
+
+def test_gold_from_target_argmax_truncates_at_data_disagree():
+    logits = torch.zeros(4, 5)
+    logits[1, 2] = 9.0  # slot 1 → token 2
+    logits[2, 4] = 9.0  # slot 2 → token 4 ≠ data
+    logits[3, 1] = 9.0  # would be token 1, dropped after disagree
+    gold, agree = _gold_tokens_from_target_logits(
+        logits,
+        first_draft_slot=1,
+        proposal_tokens=3,
+        data_tokens=[2, 9, 1],
+    )
+    assert gold == [2, 4]
+    assert agree == pytest.approx(2 / 3)
+
+
+def test_gold_from_target_argmax_keeps_full_spine_when_data_matches():
+    logits = torch.zeros(4, 5)
+    logits[1, 1] = 5.0
+    logits[2, 2] = 5.0
+    logits[3, 3] = 5.0
+    gold, agree = _gold_tokens_from_target_logits(
+        logits,
+        first_draft_slot=1,
+        proposal_tokens=3,
+        data_tokens=[1, 2, 3],
+    )
+    assert gold == [1, 2, 3]
+    assert agree == pytest.approx(1.0)
 
 
 class _DummyDraft:
@@ -448,8 +546,8 @@ def test_trpo_empty_valid_idx_uses_full_metric_schema():
 
 
 def test_trpo_empty_losses_uses_full_metric_schema():
-    # Slot 1 of block 0 is valid so anchors exist, but input_ids is too short
-    # for a gold continuation → no trees / empty losses path.
+    # Short input_ids: dataset gold is empty, but teacher-argmax gold still
+    # exists on the aligned target logits. Schema must stay complete.
     mask = torch.zeros(1, 8)
     mask[0, 1] = 1
     draft = _DummyDraft(mask)
@@ -457,13 +555,6 @@ def test_trpo_empty_losses_uses_full_metric_schema():
     _loss, metrics = compute_trpo_batch_loss(draft, **inputs)
     assert tuple(metrics) == TRPO_METRIC_KEYS
     assert metrics["trpo_anchors"] > 0.0
-    assert metrics["trpo_loss"] == 0.0
-    assert metrics["trpo_pg"] == 0.0
-    assert metrics["trpo_ce"] == 0.0
-    assert metrics["trpo_cov"] == 0.0
-    assert metrics["trpo_rank"] == 0.0
-    assert metrics["trpo_gold_in_topk"] == 0.0
-    assert metrics["trpo_gold_prefix_packed"] == 0.0
 
 
 def test_trpo_batch_loss_reports_enter_metrics():

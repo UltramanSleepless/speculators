@@ -688,6 +688,7 @@ def build_dspark_tree_proposal(
     max_proposal_tokens: int,
     top_k: int,
     max_nodes: int,
+    stats_out: dict | None = None,
 ) -> DraftProposal:
     """Build TreeSpark's packed, parent-conditioned top-k proposal.
 
@@ -721,6 +722,7 @@ def build_dspark_tree_proposal(
     pool_scores = torch.empty(0, dtype=torch.float32, device=device)
     pool_parents = torch.empty(0, dtype=torch.long, device=device)
     pool_depths = torch.empty(0, dtype=torch.long, device=device)
+    pool_local_logq = torch.empty(0, dtype=torch.float32, device=device)
 
     frontier_tokens = anchor_token_ids.reshape(-1).long()
     frontier_scores = torch.zeros(1, dtype=torch.float32, device=device)
@@ -762,6 +764,10 @@ def build_dspark_tree_proposal(
         )
         pool_tokens = torch.cat([pool_tokens, top_target_ids.reshape(-1)])
         pool_scores = torch.cat([pool_scores, candidate_scores.reshape(-1)])
+        if stats_out is not None:
+            pool_local_logq = torch.cat(
+                [pool_local_logq, top_values.reshape(-1).float()]
+            )
         pool_depths = torch.cat(
             [
                 pool_depths,
@@ -791,6 +797,17 @@ def build_dspark_tree_proposal(
         torch.argsort(pool_scores[order], descending=True, stable=True)
     ]
     packed = order[:num_selected].sort().values
+    if stats_out is not None:
+        stats_out.clear()
+        stats_out.update(
+            {
+                "pool_depths": pool_depths.detach(),
+                "pool_scores": pool_scores.detach(),
+                "pool_local_logq": pool_local_logq.detach(),
+                "packed_index": packed.detach(),
+                "num_packed": int(num_selected),
+            }
+        )
 
     remap = torch.zeros(num_pool, dtype=torch.long, device=device)
     remap[packed] = torch.arange(

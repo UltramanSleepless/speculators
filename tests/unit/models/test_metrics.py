@@ -140,6 +140,22 @@ class TestTopkAtomFklLoss:
         assert lost.item() == pytest.approx(expected.item(), abs=1e-4)
         assert lost.item() > 0.1
 
+    def test_grad_survives_when_student_misses_teacher_topk(self):
+        """q below 1e-5 on the teacher's top-k must still pull those logits up."""
+        vocab = 32
+        targets = torch.full((1, 1, vocab), -8.0)
+        targets[0, 0, 0] = 4.0
+        for i in range(1, 20):
+            targets[0, 0, i] = 2.0 - 0.15 * i
+        logits = torch.full((1, 1, vocab), -8.0)
+        logits[0, 0, 31] = 6.0
+        logits.requires_grad_(True)
+        topk_atom_fkl_loss(logits, targets).backward()
+        # Negative logit grad increases that token's probability under descent.
+        assert logits.grad is not None
+        assert logits.grad[0, 0, 0].item() < -0.1
+        assert logits.grad[0, 0, 31].item() > 0.1
+
     def test_resolve_topk_atom_fkl(self):
         assert resolve_loss_config("topk_atom_fkl")["topk_atom_fkl"][0] is (
             topk_atom_fkl_loss

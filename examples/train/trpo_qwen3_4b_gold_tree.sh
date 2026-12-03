@@ -1,5 +1,7 @@
 #!/bin/bash
-# Gold-tree clipped PPO (A/B per depth, deep-first R_d) + DSpark CE/TV.
+# Gold-tree listwise local+path (shallow-heavy, first-miss boost).
+# L = mean_d[w_d(L_local + λ L_path)] + ω L_dspark
+# w_d = exp(-d/γ) * (1 + α 1[d=first miss]). TRPO anchors: randperm.
 # 6 NPUs total: vLLM target on 1,2 ; draft train on 3,4,5,6.
 # Prerequisites: vLLM server already running (dspark_qwen3_4b_server.sh).
 # Run inside container: dspark-qwen34b-train
@@ -15,9 +17,8 @@ export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 
 MODEL="/home/z50062551/weights/Qwen3-4B"
 FROM_PRETRAINED="${FROM_PRETRAINED:-/home/z50062551/weights/dspark_qwen3_4b_block7_speculators}"
-REF_MODEL_PATH="${REF_MODEL_PATH:-$FROM_PRETRAINED}"
 DATA_PATH="${DATA_PATH:-/home/z50062551/datasets/perfectblend_qwen3_4b_5k_processed}"
-OUTPUT_DIR="${OUTPUT_DIR:-/home/z50062551/speculators/output/trpo_qwen3_4b_perfectblend_5k_gold_tree}"
+OUTPUT_DIR="${OUTPUT_DIR:-/home/z50062551/speculators/output/trpo_qwen3_4b_perfectblend_5k_gold_tree_local_path}"
 ON_GENERATE="${ON_GENERATE:-cache}"
 VLLM_PORT="${VLLM_PORT:-8000}"
 
@@ -29,14 +30,15 @@ LOGGER="tensorboard"
 
 BLOCK_SIZE=7
 MAX_ANCHORS=256
-MAX_TRPO_ANCHORS=64
+MAX_TRPO_ANCHORS=128
 TREE_TOP_K=4
 TREE_MAX_NODES=32
 TREE_PACK_MODE=leaf-up
-DSPARK_OMEGA=0.3
+DSPARK_OMEGA="${DSPARK_OMEGA:-0.0}"
 REWARD_GAMMA=4.0
-PPO_CLIP_EPS="${PPO_CLIP_EPS:-0.5}"
-CHECKPOINT_EVERY_STEPS=500
+PATH_LAMBDA="${PATH_LAMBDA:-1.0}"
+FIRST_MISS_ALPHA="${FIRST_MISS_ALPHA:-1.0}"
+CHECKPOINT_FREQ="${CHECKPOINT_FREQ:-0.5}"
 MAX_STEPS="${MAX_STEPS:-0}"
 TARGET_LAYER_IDS="1 9 17 25 33"
 DRAFT_ATTN_IMPL="sdpa"
@@ -53,8 +55,7 @@ mkdir -p "$OUTPUT_DIR/logs" "$OUTPUT_DIR/checkpoints"
 LOG_FILE="$OUTPUT_DIR/logs/trpo_$(date +%Y%m%d_%H%M%S).log"
 PID_FILE="$OUTPUT_DIR/logs/trpo.pid"
 
-echo "=== Gold-tree PPO on Ascend NPUs: $TRAIN_NPUS (ckpt every $CHECKPOINT_EVERY_STEPS) ==="
-echo "Ref: $REF_MODEL_PATH"
+echo "=== Gold-tree listwise local+path on Ascend NPUs: $TRAIN_NPUS (ckpt_freq=$CHECKPOINT_FREQ) ==="
 echo "Log: $LOG_FILE"
 
 nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
@@ -73,7 +74,6 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
   --total-seq-len "$SEQ_LENGTH" \
   --speculator-type dspark \
   --from-pretrained "$FROM_PRETRAINED" \
-  --ref-model-path "$REF_MODEL_PATH" \
   --block-size "$BLOCK_SIZE" \
   --max-anchors "$MAX_ANCHORS" \
   --max-trpo-anchors "$MAX_TRPO_ANCHORS" \
@@ -82,8 +82,9 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
   --tree-pack-mode "$TREE_PACK_MODE" \
   --dspark-omega "$DSPARK_OMEGA" \
   --dflash-decay-gamma "$REWARD_GAMMA" \
-  --ppo-clip-eps "$PPO_CLIP_EPS" \
-  --checkpoint-every-steps "$CHECKPOINT_EVERY_STEPS" \
+  --path-lambda "$PATH_LAMBDA" \
+  --first-miss-alpha "$FIRST_MISS_ALPHA" \
+  --checkpoint-freq "$CHECKPOINT_FREQ" \
   --max-steps "$MAX_STEPS" \
   --draft-attn-impl "$DRAFT_ATTN_IMPL" \
   --target-layer-ids $TARGET_LAYER_IDS \

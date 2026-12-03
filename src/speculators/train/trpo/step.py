@@ -8,6 +8,7 @@ import torch
 
 from speculators.train.trpo.advantage import compute_depth_advantages
 from speculators.train.trpo.expand import (
+    _draft_ids_to_target,
     expand_and_pack_tree,
     gold_enter_loss,
     live_coverage_loss,
@@ -24,6 +25,8 @@ from speculators.tree.pack import PackMode
 
 # Trainer all-reduces metrics by iterating dict values. Every rank must return
 # the same keys in the same order, including empty-anchor / empty-loss batches.
+TRPO_DIAG_DEPTHS = 7
+
 TRPO_METRIC_KEYS: tuple[str, ...] = (
     "trpo_anchors",
     "trpo_nodes",
@@ -36,6 +39,23 @@ TRPO_METRIC_KEYS: tuple[str, ...] = (
     "trpo_gold_in_topk",
     "trpo_gold_prefix_packed",
     "trpo_loss",
+    "trpo_local",
+    "trpo_path",
+    "trpo_dspark",
+    "trpo_gold_path_in_k",
+    "trpo_gold_rank",
+    "trpo_rank_gt_k",
+    "trpo_rank_gt_20",
+    "trpo_miss_frac",
+    "trpo_miss_depth",
+    "trpo_miss_rank",
+    "trpo_miss_local",
+    "trpo_miss_frontier",
+    "trpo_miss_pack",
+    "trpo_miss_parent",
+    "trpo_gold_agree",
+    *[f"trpo_d{d}_in_k" for d in range(TRPO_DIAG_DEPTHS)],
+    *[f"trpo_d{d}_miss" for d in range(TRPO_DIAG_DEPTHS)],
 )
 
 
@@ -65,7 +85,7 @@ def _gold_tokens_for_anchor(
     proposal_tokens: int,
     sample_from_anchor: bool,
 ) -> list[int]:
-    """Ground-truth continuation tokens used as gold + accept target."""
+    """Dataset continuation tokens (not origtree gold). Used as agree baseline."""
     # sample_from_anchor=True: slot k predicts token at anchor+k+1
     # sample_from_anchor=False: slot k (k>=1) predicts token at anchor+k
     start = int(anchor) + (1 if sample_from_anchor else 1)
@@ -78,6 +98,68 @@ def _gold_tokens_for_anchor(
             break
         out.append(int(seq[pos].item()))
     return out
+
+
+def _gold_tokens_from_target_logits(
+    block_target_logits: torch.Tensor,
+    *,
+    first_draft_slot: int,
+    proposal_tokens: int,
+    draft: Any | None = None,
+    data_tokens: list[int] | None = None,
+    slot_mask: torch.Tensor | None = None,
+    truncate_at_data_disagree: bool = True,
+) -> tuple[list[int], float]:
+    """Origtree / CE gold: ``argmax(target logits)`` at each draft slot.
+
+    Captured ``targets`` are teacher-forced on the *data* prefix. Depth 0 is
+    always the origtree first accept. Later slots match origtree only while
+    greedy equals the dataset token (same prefix). After the first disagree,
+    later logits are for the wrong prefix, so the spine keeps that greedy
+    token (the real next accept) and stops.
+
+    Returns ``(gold_token_ids in verifier vocab, agree_frac vs data_tokens)``.
+    """
+    n_slots = min(
+        int(proposal_tokens),
+        max(0, int(block_target_logits.shape[0]) - int(first_draft_slot)),
+    )
+    greedy: list[int] = []
+    for i in range(n_slots):
+        slot = int(first_draft_slot) + i
+        if slot_mask is not None and float(slot_mask[slot].item()) == 0.0:
+            break
+        draft_id = int(block_target_logits[slot].argmax().item())
+        if draft is not None:
+            mapped = _draft_ids_to_target(
+                draft,
+                torch.tensor(
+                    [draft_id],
+                    device=block_target_logits.device,
+                    dtype=torch.long,
+                ),
+            )
+            tok = int(mapped.reshape(-1)[0].item())
+        else:
+            tok = draft_id
+        greedy.append(tok)
+
+    n_cmp = min(len(greedy), len(data_tokens or ()))
+    n_agree = (
+        sum(int(greedy[i] == int(data_tokens[i])) for i in range(n_cmp))
+        if data_tokens is not None
+        else 0
+    )
+    agree = float(n_agree) / float(n_cmp) if n_cmp else 0.0
+
+    gold = greedy
+    if truncate_at_data_disagree and data_tokens is not None:
+        gold = []
+        for i, tok in enumerate(greedy):
+            gold.append(tok)
+            if i < len(data_tokens) and tok != int(data_tokens[i]):
+                break
+    return gold, agree
 
 
 def compute_trpo_batch_loss(
@@ -149,11 +231,19 @@ def compute_trpo_batch_loss(
 
     for bi in chosen.tolist():
         anchor = int(anchor_positions[bi].item())
-        gold = _gold_tokens_for_anchor(
+        data_gold = _gold_tokens_for_anchor(
             input_ids,
             anchor=anchor,
             proposal_tokens=prop_len,
             sample_from_anchor=sfa,
+        )
+        gold, _agree = _gold_tokens_from_target_logits(
+            target_blocks[bi],
+            first_draft_slot=first_slot,
+            proposal_tokens=prop_len,
+            draft=draft,
+            data_tokens=data_gold,
+            slot_mask=mask_blocks[bi],
         )
         if len(gold) < 1:
             continue
@@ -335,7 +425,7 @@ def compute_slot_ref_batch_loss(
             if cuda_state is not None:
                 torch.cuda.set_rng_state(cuda_state)
 
-    hidden, base_logits, _targets, aligned_loss_mask, anchored_block_indices = (
+    hidden, base_logits, targets, aligned_loss_mask, anchored_block_indices = (
         _backbone_with_seed(draft)
     )
     with torch.no_grad():
@@ -345,6 +435,7 @@ def compute_slot_ref_batch_loss(
     num_blocks = int(base_logits.shape[1] // block)
     base_blocks = base_logits.view(num_blocks, block, -1)
     hidden_blocks = hidden.view(num_blocks, block, -1)
+    target_blocks = targets.view(num_blocks, block, -1)
     ref_base_blocks = ref_logits.view(num_blocks, block, -1)
     ref_hidden_blocks = ref_hidden.view(num_blocks, block, -1)
     mask_blocks = aligned_loss_mask.view(num_blocks, block)
@@ -373,11 +464,19 @@ def compute_slot_ref_batch_loss(
 
     for bi in chosen.tolist():
         anchor = int(anchor_positions[bi].item())
-        gold = _gold_tokens_for_anchor(
+        data_gold = _gold_tokens_for_anchor(
             input_ids,
             anchor=anchor,
             proposal_tokens=prop_len,
             sample_from_anchor=sfa,
+        )
+        gold, _agree = _gold_tokens_from_target_logits(
+            target_blocks[bi],
+            first_draft_slot=first_slot,
+            proposal_tokens=prop_len,
+            draft=draft,
+            data_tokens=data_gold,
+            slot_mask=mask_blocks[bi],
         )
         if len(gold) < 1:
             continue

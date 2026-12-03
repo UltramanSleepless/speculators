@@ -23,6 +23,7 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from scripts.train import (
     DECODER_SHAPING_FLAGS,
+    _apply_explicit_block_size,
     _build_from_config_only,
     _resolve_draft_head_dim,
     build_draft_model,
@@ -773,3 +774,60 @@ def test_create_layer_config_infers_moe_intermediate_size():
         config = _create_layer_config_for(verifier)
 
     assert config.intermediate_size == 3 * 32
+
+
+# ---------------------------------------------------------------------------
+# --block-size override on --from-pretrained checkpoints
+# ---------------------------------------------------------------------------
+
+
+def _dspark_config(block_size: int = 7):
+    from speculators.models.dspark.config import DSparkSpeculatorConfig
+
+    return DSparkSpeculatorConfig(
+        block_size=block_size,
+        sample_from_anchor=True,
+        speculators_config=SpeculatorsConfig(
+            algorithm="dspark",
+            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=block_size)],
+            default_proposal_method="greedy",
+            verifier=VerifierConfig(
+                name_or_path="v",
+                architectures=["Qwen3ForCausalLM"],
+            ),
+        ),
+    )
+
+
+def test_apply_explicit_block_size_overrides_checkpoint():
+    config = _dspark_config(7)
+    args = SimpleNamespace(block_size=15, explicit_dests={"block_size"})
+
+    _apply_explicit_block_size(config, args)
+
+    assert config.block_size == 15
+    assert config.speculators_config.proposal_methods[0].speculative_tokens == 15
+
+
+def test_apply_explicit_block_size_skips_argparse_default():
+    config = _dspark_config(7)
+    args = SimpleNamespace(block_size=8, explicit_dests=set())
+
+    _apply_explicit_block_size(config, args)
+
+    assert config.block_size == 7
+    assert config.speculators_config.proposal_methods[0].speculative_tokens == 7
+
+
+def test_block_size_cli_flag_is_marked_explicit(monkeypatch):
+    args = _parse(
+        monkeypatch,
+        ["--from-pretrained", "ckpt", "--block-size", "15"],
+    )
+    assert args.block_size == 15
+    assert "block_size" in args.explicit_dests
+
+
+def test_block_size_default_is_not_explicit(monkeypatch):
+    args = _parse(monkeypatch, ["--from-pretrained", "ckpt"])
+    assert "block_size" not in args.explicit_dests

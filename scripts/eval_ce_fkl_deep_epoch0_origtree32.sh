@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CE+topk_atom_fkl deep-exp epoch0_end: official original-tree k=4 / 32.
-# Idle NPUs 4,5 (50k epoch4 eval on 0-3; 6 spare; 7 occupied). Serial:
+# 4 NPUs 0-3 (gsm8k/humaneval already done; remaining: mt-bench → swe-bench → aime24). Serial:
 # gsm8k → humaneval → mt-bench → swe-bench → aime24
 # Must run inside dspark-qwen34b-train.
 set -euo pipefail
@@ -9,7 +9,7 @@ DRAFT="/home/z50062551/speculators/output/dspark_qwen3_4b_perfectblend_20k_ce_to
 VERIFIER="/home/z50062551/weights/Qwen3-4B"
 DATASETS_ROOT="/home/z50062551/eval"
 EVAL_ROOT="/home/z50062551/speculators/eval_results/qwen3_4b_ce_topk_atom_fkl_deep_epoch0_origtree_k4_n32"
-DEVICES="4,5"
+DEVICES="0,1,2,3"
 DATASETS=(gsm8k humaneval mt-bench swe-bench aime24)
 
 mkdir -p "$EVAL_ROOT/logs"

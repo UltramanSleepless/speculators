@@ -115,18 +115,27 @@ def topk_atom_fkl_loss(
     gradient. Probabilities are **not** renormalized over ``S``. The extra bin
     is the leftover mass ``1 - sum_S``, so the 17-way (or ``k+1``-way) simplex
     keeps the same head/tail scale as the full vocabulary. Default ``k=16``.
+
+    ``log q`` on ``S`` comes from ``log_softmax``. Clamping the probability
+    before ``log`` zeros the logit gradient once ``q < 1e-5``, so a draft that
+    has left the teacher's top-k cannot be pulled back. The atom term is still
+    clamped: when the draft misses ``S``, leftover mass is near 1 and that log
+    is finite.
     """
-    draft_q = torch.nn.functional.softmax(logits, dim=-1, dtype=torch.float32)
+    log_q = torch.nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32)
     target_p = torch.nn.functional.softmax(targets, dim=-1, dtype=torch.float32)
     vocab = int(target_p.shape[-1])
     k = min(int(top_k), vocab)
     p_sel, top_idx = target_p.topk(k, dim=-1)
-    q_sel = draft_q.gather(-1, top_idx)
+    log_q_sel = log_q.gather(-1, top_idx)
+    q_sel = log_q_sel.exp()
     p_atom = (1.0 - p_sel.sum(dim=-1, keepdim=True)).clamp_min(0.0)
     q_atom = (1.0 - q_sel.sum(dim=-1, keepdim=True)).clamp_min(0.0)
-    p_17 = torch.cat([p_sel, p_atom], dim=-1).clamp_min(_EPS)
-    q_17 = torch.cat([q_sel, q_atom], dim=-1).clamp_min(_EPS)
-    return (p_17 * (p_17.log() - q_17.log())).sum(dim=-1)
+    head = (p_sel * (p_sel.clamp_min(_EPS).log() - log_q_sel)).sum(dim=-1)
+    p_atom_c = p_atom.clamp_min(_EPS)
+    q_atom_c = q_atom.clamp_min(_EPS)
+    atom = (p_atom_c * (p_atom_c.log() - q_atom_c.log())).sum(dim=-1)
+    return head + atom
 
 
 def reverse_kl_div_loss(

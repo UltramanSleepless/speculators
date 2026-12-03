@@ -17,10 +17,11 @@
 #     --max-trpo-anchors, --tree-top-k, --tree-max-nodes, --tree-pack-mode
 #     --dspark-omega, --ppo-clip-eps, --max-steps
 #   CHANGE (FKL recipe, matching Qwen 20k CE+FKL):
-#     --loss-fn '{"ce": 1.0, "topk_atom_fkl": 1.0}'
+#     --loss-fn '{"ce": 1.0, "topk_atom_fkl": 2.0}'  (no TV)
 #     --per-position-loss-weight deep-exp-decay
-#     --no-enable-confidence-head
-#     gamma stays 7.0 (29B block=15; Qwen FKL used 4.0 only because block=7)
+#     --no-enable-confidence-head and --confidence-head-alpha 0
+#       (from_pretrained keeps the official head; alpha=0 zeros the BCE)
+#     gamma=20 (block=15, accept_len ~8: flatten so early slots keep weight)
 #
 # Prerequisites:
 #   1. vLLM already serving TeleChat4-29B with
@@ -62,7 +63,7 @@ fi
 MODEL="${MODEL:-/hpfs/nlp/yangzhihao/ckpts/TeleChat4-29B/29b_12.05T_wodsa_id20_s3_256k_8_260903_1000_final_hf}"
 DATA_PATH="${DATA_PATH:-/hpfs/huawei-2607/shangxt/tmpDataTest/arrow_open_perfected_dehup_80w_no_thinking_full_vocab}"
 CODE_PATH="${CODE_PATH:-/home/z50062551/speculators}"
-OUTPUT_DIR="${OUTPUT_DIR:-/hpfs/huawei-2607/shangxt/Telecom-29B/ce_topk_atom_fkl_bs15}"
+OUTPUT_DIR="${OUTPUT_DIR:-/hpfs/huawei-2607/shangxt/Telecom-29B/ce_topk_atom_fkl_bs15_logq}"
 FROM_PRETRAINED="${FROM_PRETRAINED:?set FROM_PRETRAINED to the trained TeleChat4-29B DSpark checkpoint directory}"
 export PYTHONPATH="${CODE_PATH}/src${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -73,15 +74,16 @@ VLLM_ENDPOINTS=(
 )
 
 SEQ_LENGTH="${SEQ_LENGTH:-3072}"
-EPOCHS="${EPOCHS:-1}"
+EPOCHS="${EPOCHS:-3}"
 LR="${LR:-3e-5}"
 OPTIMIZER="${OPTIMIZER:-adamw}"
 LOGGER="${LOGGER:-tensorboard}"
 
 BLOCK_SIZE=15
 MAX_ANCHORS="${MAX_ANCHORS:-512}"
-# 29B block=15: slot0 ≈ exp(-14/7)=0.135. Do not copy Qwen's gamma=4.0 (block=7).
-DFLASH_DECAY_GAMMA="${DFLASH_DECAY_GAMMA:-7.0}"
+# block=15, typical accept_len ~8. gamma=20 → slot0≈0.50, slot14=1 (not 7.4×).
+# Do not copy Qwen's gamma=4.0 (that would make slot0≈0.03).
+DFLASH_DECAY_GAMMA="${DFLASH_DECAY_GAMMA:-20.0}"
 TARGET_LAYER_IDS="1 10 19 28 37"
 DRAFT_ATTN_IMPL="sdpa"
 MASK_TOKEN_ID=139
@@ -89,9 +91,12 @@ MARKOV_RANK=256
 MARKOV_HEAD_TYPE="${MARKOV_HEAD_TYPE:-vanilla}"
 # Override e.g. LOSS_FN='{"ce": 1.0, "topk_atom_fkl": 5.0}'
 LOSS_FN="${LOSS_FN:-{\"ce\": 1.0, \"topk_atom_fkl\": 2.0}}"
+# from_pretrained ignores --no-enable-confidence-head; zero the BCE term instead.
+CONFIDENCE_HEAD_ALPHA="${CONFIDENCE_HEAD_ALPHA:-0.0}"
 ON_GENERATE="${ON_GENERATE:-delete}"
 REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-300}"
-CHECKPOINT_FREQ="${CHECKPOINT_FREQ:-0.1}"
+# 0.5 = mid-epoch + epoch-end (two ckpts per epoch: epochN_step* and epochN_end).
+CHECKPOINT_FREQ="${CHECKPOINT_FREQ:-0.5}"
 
 TRAIN_NPUS="${TRAIN_NPUS:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}"
 NUM_TRAIN_NPUS="${NUM_TRAIN_NPUS:-$NPROC_PER_NODE}"
@@ -108,7 +113,7 @@ export HCCL_SOCKET_IFNAME="${NIC_NAME}"
 
 echo "[$(date '+%F %T')] CE+topk_atom_fkl node_rank=${NODE_RANK} local_ip=${LOCAL_IP} master=${MASTER_ADDR}:${MASTER_PORT}"
 echo "Draft:   $FROM_PRETRAINED"
-echo "Loss:    $LOSS_FN  deep-exp-decay gamma=$DFLASH_DECAY_GAMMA"
+echo "Loss:    $LOSS_FN  deep-exp-decay gamma=$DFLASH_DECAY_GAMMA  conf_alpha=$CONFIDENCE_HEAD_ALPHA"
 echo "Log:     $LOG_FILE"
 
 cd "$CODE_PATH"
@@ -141,6 +146,7 @@ nohup env ASCEND_RT_VISIBLE_DEVICES="$TRAIN_NPUS" torchrun \
   --markov-rank "$MARKOV_RANK" \
   --markov-head-type "$MARKOV_HEAD_TYPE" \
   --no-enable-confidence-head \
+  --confidence-head-alpha "$CONFIDENCE_HEAD_ALPHA" \
   --loss-fn "$LOSS_FN" \
   --per-position-loss-weight deep-exp-decay \
   --dflash-decay-gamma "$DFLASH_DECAY_GAMMA" \

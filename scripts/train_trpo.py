@@ -8,7 +8,7 @@ training via ``scripts/train.py`` is unchanged.
 Modes:
   * ``tree`` (default): expand + DeepTree pack + CE/coverage/PG
   * ``slot-ref``: no tree; slot top-k rewards with frozen reference draft
-  * ``gold-tree``: eval-protocol tree, clipped PPO on gold A/B (deep-first R_d) + DSpark CE/TV
+  * ``gold-tree``: eval-protocol tree, listwise local+path ranking + DSpark
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ if str(_SCRIPTS) not in sys.path:
 import train as train_script  # noqa: E402
 
 from speculators.train.trpo.gold_tree import (  # noqa: E402
-    compute_gold_tree_ppo_batch_loss,
+    compute_gold_tree_batch_loss,
 )
 from speculators.train.trpo.step import (  # noqa: E402
     TRPO_METRIC_KEYS,
@@ -46,7 +46,7 @@ def _parse_args():
         type=str,
         default="tree",
         choices=["tree", "slot-ref", "gold-tree"],
-        help="tree: expand/pack TRPO; slot-ref: slot top-k; gold-tree: A/B PPO.",
+        help="tree: expand/pack TRPO; slot-ref: slot top-k; gold-tree: listwise local+path.",
     )
     pre.add_argument("--tree-top-k", type=int, default=4)
     pre.add_argument("--tree-max-nodes", type=int, default=32)
@@ -81,14 +81,32 @@ def _parse_args():
     pre.add_argument(
         "--dspark-omega",
         type=float,
-        default=0.3,
+        default=0.0,
         help="Weight on DSpark CE/TV in gold-tree mode (L = L_tree + ω L_dspark).",
+    )
+    pre.add_argument(
+        "--path-lambda",
+        type=float,
+        default=1.0,
+        help="Gold-tree: λ on L_path inside w_d (L_local + λ L_path).",
+    )
+    pre.add_argument(
+        "--first-miss-alpha",
+        type=float,
+        default=1.0,
+        help="Gold-tree: extra weight α on the first packed-prefix miss depth.",
+    )
+    pre.add_argument(
+        "--rank-margin",
+        type=float,
+        default=0.0,
+        help="Unused (kept for CLI compatibility). Gold-tree uses listwise now.",
     )
     pre.add_argument(
         "--ppo-clip-eps",
         type=float,
-        default=0.5,
-        help="Gold-tree PPO: clamp ρ=π/π_ref to [1-ε, 1+ε]. 0 disables clip.",
+        default=0.0,
+        help="Unused (kept for CLI compatibility). Gold-tree no longer uses PPO.",
     )
     pre.add_argument(
         "--checkpoint-every-steps",
@@ -268,13 +286,7 @@ def _install_gold_tree_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any])
             "max_anchors",
         ):
             kwargs.pop(key, None)
-        ref = getattr(self, "_trpo_ref_model", None)
-        if ref is not None:
-            ref_param = next(ref.parameters(), None)
-            if ref_param is not None and ref_param.device != hidden_states.device:
-                ref.to(hidden_states.device)
-            ref.eval()
-        loss, metrics = compute_gold_tree_ppo_batch_loss(
+        loss, metrics = compute_gold_tree_batch_loss(
             self,
             hidden_states=hidden_states,
             input_ids=input_ids,
@@ -289,20 +301,23 @@ def _install_gold_tree_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any])
             tree_pack_mode=trpo_cfg["tree_pack_mode"],
             reward_gamma=trpo_cfg["reward_gamma"],
             dspark_omega=trpo_cfg["dspark_omega"],
-            ppo_clip_eps=trpo_cfg["ppo_clip_eps"],
+            path_lambda=trpo_cfg["path_lambda"],
+            first_miss_alpha=trpo_cfg["first_miss_alpha"],
             loss_config=loss_config,
         )
         return None, loss, _metric_bundle(loss, metrics)
 
     draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
     logger.info(
-        "Installed gold-tree PPO forward (top_k=%s max_nodes=%s "
-        "max_trpo_anchors=%s omega=%s clip_eps=%s deep_reward=True)",
+        "Installed gold-tree first-miss wide-local+path forward (top_k=%s max_nodes=%s "
+        "max_trpo_anchors=%s omega=%s path_lambda=%s first_miss_alpha=%s gamma=%s)",
         trpo_cfg["tree_top_k"],
         trpo_cfg["tree_max_nodes"],
         trpo_cfg["max_trpo_anchors"],
         trpo_cfg["dspark_omega"],
-        trpo_cfg["ppo_clip_eps"],
+        trpo_cfg["path_lambda"],
+        trpo_cfg["first_miss_alpha"],
+        trpo_cfg["reward_gamma"],
     )
 
 
@@ -327,8 +342,9 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
         "lambda_rank": float(args.lambda_rank),
         "reward_gamma": float(getattr(args, "dflash_decay_gamma", 4.0)),
         "kl_coef": float(getattr(args, "kl_coef", 0.1)),
-        "dspark_omega": float(getattr(args, "dspark_omega", 0.3)),
-        "ppo_clip_eps": float(getattr(args, "ppo_clip_eps", 0.5)),
+        "dspark_omega": float(getattr(args, "dspark_omega", 0.0)),
+        "path_lambda": float(getattr(args, "path_lambda", 1.0)),
+        "first_miss_alpha": float(getattr(args, "first_miss_alpha", 1.0)),
         "mode": mode,
     }
     max_steps = int(getattr(args, "max_steps", 0) or 0)
@@ -341,10 +357,10 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
 
     def build_draft_model(*a, **kw):  # noqa: ANN001
         model = orig_build(*a, **kw)
-        if mode in ("slot-ref", "gold-tree"):
+        if mode == "slot-ref":
             if not ref_path:
                 raise ValueError(
-                    f"{mode} mode needs --ref-model-path or --from-pretrained"
+                    "slot-ref mode needs --ref-model-path or --from-pretrained"
                 )
             saved_from = args.from_pretrained
             args.from_pretrained = ref_path
@@ -353,11 +369,10 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
             finally:
                 args.from_pretrained = saved_from
             object.__setattr__(model, "_trpo_ref_model", _freeze_ref(ref))
-            if mode == "slot-ref":
-                _install_slot_ref_forward(model, trpo_cfg)
-            else:
-                _install_gold_tree_forward(model, trpo_cfg)
+            _install_slot_ref_forward(model, trpo_cfg)
             logger.info("Attached frozen reference draft from %s", ref_path)
+        elif mode == "gold-tree":
+            _install_gold_tree_forward(model, trpo_cfg)
         else:
             _install_tree_forward(model, trpo_cfg)
         return model

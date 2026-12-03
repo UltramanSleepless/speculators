@@ -420,6 +420,52 @@ def parse_vocab_mappings(args: argparse.Namespace):
     return None, None, verifier_vocab_size
 
 
+def _apply_explicit_block_size(config, args: argparse.Namespace) -> None:
+    """Honor ``--block-size`` on a loaded checkpoint config.
+
+    ``--from-pretrained`` otherwise keeps ``config.block_size`` from the
+    checkpoint, so passing ``--block-size 15`` on a block-7 DSpark would still
+    unroll 7. Only applies when the flag was actually on the CLI: the argparse
+    default is 8 and must not silently rewrite every checkpoint.
+    """
+    explicit = getattr(args, "explicit_dests", None)
+    if not explicit or "block_size" not in explicit:
+        return
+    if not hasattr(config, "block_size"):
+        return
+    new = int(args.block_size)
+    if new < 1:
+        raise ValueError(f"--block-size must be >= 1, got {new}")
+    old = config.block_size
+    config.block_size = new
+    spec = getattr(config, "speculators_config", None)
+    methods = getattr(spec, "proposal_methods", None) if spec is not None else None
+    if methods:
+        sample = bool(getattr(config, "sample_from_anchor", False))
+        spec_tokens = new if sample else max(new - 1, 0)
+        for method in methods:
+            if hasattr(method, "speculative_tokens"):
+                method.speculative_tokens = spec_tokens
+    if old != new:
+        logger.info(
+            "Overriding checkpoint block_size %s -> %s from --block-size",
+            old,
+            new,
+        )
+
+
+def _sync_model_block_size(model, args: argparse.Namespace) -> None:
+    """Keep ``model.block_size`` aligned after ``from_pretrained`` copies config."""
+    explicit = getattr(args, "explicit_dests", None)
+    if not explicit or "block_size" not in explicit:
+        return
+    new = int(args.block_size)
+    if hasattr(model, "config"):
+        _apply_explicit_block_size(model.config, args)
+    if hasattr(model, "block_size"):
+        model.block_size = new
+
+
 def _build_from_config_only(
     model_class: type[SpeculatorModel],
     path: str,
@@ -500,19 +546,24 @@ def build_draft_model(
             # __init__ resolves its own default ("eager") when it is absent.
             config = model_class.config_class.from_pretrained(args.from_pretrained)
             config.transformer_layer_config._attn_implementation = args.draft_attn_impl
-            return model_class.from_pretrained(
+            _apply_explicit_block_size(config, args)
+            model = model_class.from_pretrained(
                 args.from_pretrained,
                 config=config,
                 t2d=t2d,
                 d2t=d2t,
                 verifier=args.verifier_name_or_path,
             )
-        return model_class.from_pretrained(
+            _sync_model_block_size(model, args)
+            return model
+        model = model_class.from_pretrained(
             args.from_pretrained,
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
         )
+        _sync_model_block_size(model, args)
+        return model
 
     if args.speculator_type == "mtp":
         # MTP uses the verifier's own decoder config as the draft
@@ -643,6 +694,17 @@ def main(args: argparse.Namespace):  # noqa: C901
     model_class = registry[args.speculator_type]
 
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+    if get_rank() == 0:
+        logger.info(
+            "Draft loaded: type=%s block_size=%s max_anchors=%s",
+            args.speculator_type,
+            getattr(
+                draft_model,
+                "block_size",
+                getattr(getattr(draft_model, "config", None), "block_size", None),
+            ),
+            args.max_anchors,
+        )
 
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
@@ -1374,7 +1436,10 @@ def parse_args():
     if args.muon_lr is None:
         args.muon_lr = 10 * args.lr
 
-    provided = explicitly_provided_dests(parser, DECODER_SHAPING_FLAGS)
+    provided = explicitly_provided_dests(
+        parser, list(DECODER_SHAPING_FLAGS) + ["block_size"]
+    )
+    args.explicit_dests = provided
     validate_draft_init_args(parser, args, provided)
     resolve_loss_config(args.loss_fn)
 

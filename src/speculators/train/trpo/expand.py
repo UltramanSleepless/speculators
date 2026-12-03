@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -18,6 +18,8 @@ class ExpandedPackedTree:
 
     packed: PackedTree
     frontier_parents: list[list[int]]
+    # Detached cumulative path logprobs of the kept-k frontier after each depth.
+    frontier_path_scores: list[torch.Tensor] = field(default_factory=list)
 
 
 def _draft_ids_to_target(draft: Any, draft_ids: torch.Tensor) -> torch.Tensor:
@@ -105,6 +107,7 @@ def expand_and_pack_tree(
     frontier_pool = torch.full((1,), -1, dtype=torch.long, device=device)
     frontier_states = None
     frontier_parents: list[list[int]] = []
+    frontier_path_scores: list[torch.Tensor] = []
 
     if use_rnn and first > 0:
         for reserved_slot in range(first):
@@ -153,6 +156,7 @@ def expand_and_pack_tree(
             frontier_tokens = top_target_ids.reshape(-1)[selected]
             frontier_scores = candidate_scores.reshape(-1)[selected]
             frontier_pool = pool_start + selected
+            frontier_path_scores.append(frontier_scores.detach())
             if use_rnn and new_states is not None:
                 frontier_states = new_states[selected // k]
 
@@ -165,7 +169,11 @@ def expand_and_pack_tree(
         top_k=top_k,
         mode=pack_mode,
     )
-    return ExpandedPackedTree(packed=packed, frontier_parents=frontier_parents)
+    return ExpandedPackedTree(
+        packed=packed,
+        frontier_parents=frontier_parents,
+        frontier_path_scores=frontier_path_scores,
+    )
 
 
 def _target_to_draft_id(draft: Any, token_id: int, *, vocab_size: int) -> int | None:
